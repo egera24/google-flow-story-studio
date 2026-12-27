@@ -34,7 +34,7 @@ This creates:
    - **Clue & Payoff Ledger** (seeded into `story_state.json -> clueLedger` with `plantedIn` and `targetPayoff`, including every clue supporting the finale plot twist)
    - **Initial `characterStates`** (starting location, knowledge, and relationships in `story_state.json`)
 2. **Auto-Populate `story_config.json`:**
-   - **`qualityControl`**: Set `criticModel` to **`"Gemini Helium (High)"`** and `criticFallbackModel` to **`"Gemini Hydrogen (High)"`** (strict cross-model rule: never run critics on the same model as the writer — e.g. Neon writes, Helium critiques, Hydrogen is fallback), plus `maxScriptRevisionPasses: 2`, `maxWordsPerScene: 25`, and `bannedSlopPhrases`.
+   - **`qualityControl`**: Set `criticModelPreference` to `["Gemini Helium (High)", "Gemini Hydrogen (High)", "Gemini Carbon (High)", "pro"]` (strict cross-model rule: always pick the first model whose family differs from the active writer model — never `inherit`), plus `maxScriptRevisionPasses: 2`, `maxWordsPerScene: 25`, and `bannedSlopPhrases`.
    - **`visualStyle.promptPrefix`** & **`forbiddenKeywords`**: Pure descriptive style phrase with **zero trademarked studio/franchise names**.
    - **`anchors.characters`**: Every recurring character with `silhouetteLock`, IP-safe `promptAlias`, AND a **`voiceFingerprint`** (`cadence`, `neverSays`, and 1–2 canonical `sampleLines` to prevent homogeneous AI voices).
    - **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock`.
@@ -50,6 +50,6 @@ Delegate to the `browser` subagent (`Model: "flash"`), using **language-independ
    - **Medium Action Plate:** Tighter mid-shot derived from the Wide plate (background props outside the crop stay cleanly off-frame).
    - **Reverse Angle Plate:** Looking *out* from the main shelf/area toward the opposite wall/window (prevents duplicate shelves appearing behind characters!).
 3. Visually inspect every anchor and Master Set Plate via `read_file` to verify zero unwanted traits or duplicate props.
-4. Save every anchor and Master Set Plate under `<project_dir>/assets/anchors/` and record their paths in `story_config.json` (`anchors` and `setMaps.*.masterPlates`).
+4. **Browser Sandbox Handoff:** Copy downloaded anchor images from the `browser` subagent's download sandbox into `<project_dir>/assets/anchors/` and record their paths in `story_config.json` (`anchors` and `setMaps.*.masterPlates`). Whenever uploading a local file to Google Flow via `browser`, first stage it under `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` (cleared automatically after each turn).
 
 Once all anchors are locked and verified, the project is ready for **`flow-episode-producer`**.

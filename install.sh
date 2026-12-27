@@ -24,9 +24,10 @@ if command -v python3 >/dev/null 2>&1; then
     echo "Creating isolated Python virtual environment (.venv)..."
     python3 -m venv "${TARGET_DIR}/.venv"
   fi
-  echo "Installing/updating kokoro-onnx, soundfile, edge-tts, and moderngl (GPU video) in plugin .venv..."
-  "${TARGET_DIR}/.venv/bin/python" -m pip install --quiet --upgrade kokoro-onnx soundfile edge-tts moderngl
-  echo "[OK] Python .venv + Kokoro-82M (offline) + edge-tts + moderngl GPU ready."
+  echo "Installing/updating CPU PyTorch + full audio/media/GPU stack in plugin .venv..."
+  "${TARGET_DIR}/.venv/bin/python" -m pip install --quiet --upgrade torch --index-url https://download.pytorch.org/whl/cpu
+  "${TARGET_DIR}/.venv/bin/python" -m pip install --quiet --upgrade pillow faster-whisper kokoro-onnx soundfile edge-tts moderngl snac
+  echo "[OK] Python .venv ready (Pillow, faster-whisper, Kokoro-82M, Orpheus SNAC, edge-tts, moderngl GPU)."
 else
   echo "[WARN] python3 not found on PATH. Install Python 3.10+ to use narration & export scripts."
 fi

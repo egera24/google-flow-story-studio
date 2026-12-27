@@ -23,9 +23,9 @@ from pathlib import Path
 
 GATE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "lint": ("script",),
-    "script_critic": ("script",),
+    "script_critic": ("script", "state"),
     "images_precheck": ("images",),
-    "visual_qc": ("images", "script"),
+    "visual_qc": ("images", "anchors", "script"),
     "audio_qa": ("audio", "script"),
     "audio_review": ("audio", "script"),
     "video_qa": ("video",),
@@ -33,7 +33,7 @@ GATE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 
 STAGE_REQUIREMENTS: dict[str, list[str]] = {
     "images": ["lint", "script_critic"],
-    "audio": ["lint", "script_critic", "images_precheck"],
+    "audio": ["lint", "script_critic"],
     "export": ["lint", "script_critic", "images_precheck", "visual_qc", "audio_qa", "audio_review"],
     "all": ["lint", "script_critic", "images_precheck", "visual_qc", "audio_qa", "audio_review", "video_qa"],
 }
@@ -54,17 +54,79 @@ def _load_episode(project_dir: Path, ep_id: str) -> tuple[Path, dict | None]:
     return ep_path, json.loads(ep_path.read_text(encoding="utf-8-sig"))
 
 
+def _canonical_json_bytes(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _load_json_optional(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+
+
 def compute_script_hash(project_dir: Path, ep_id: str) -> str | None:
     ep_path = project_dir / "episodes" / ep_id / "episode.json"
-    cfg_path = project_dir / "story_config.json"
     if not ep_path.exists():
         return None
     h = hashlib.sha256()
+    ep = _load_json_optional(ep_path)
     h.update(b"episode.json\0")
-    h.update(ep_path.read_bytes())
-    if cfg_path.exists():
-        h.update(b"\0story_config.json\0")
-        h.update(cfg_path.read_bytes())
+    h.update(_canonical_json_bytes(ep) if ep is not None else ep_path.read_bytes())
+
+    # Hash only script/visual-relevant subtrees of story_config.json so cosmetic video/endCard tweaks
+    # don't invalidate upstream lint, script_critic, visual_qc, or audio gates.
+    cfg = _load_json_optional(project_dir / "story_config.json")
+    if cfg is not None:
+        script_cfg_view = {
+            "visualStyle": cfg.get("visualStyle"),
+            "setMaps": cfg.get("setMaps"),
+            "anchors": cfg.get("anchors"),
+            "qualityControl": cfg.get("qualityControl"),
+            "physicsRules": cfg.get("physicsRules"),
+            "language": cfg.get("language"),
+            "authoringMode": cfg.get("authoringMode"),
+        }
+        h.update(b"\0story_config.script\0")
+        h.update(_canonical_json_bytes(script_cfg_view))
+    return h.hexdigest()
+
+
+def compute_state_hash(project_dir: Path) -> str:
+    state_path = project_dir / "story_state.json"
+    if not state_path.exists():
+        return "none"
+    state = _load_json_optional(state_path)
+    return hashlib.sha256(
+        _canonical_json_bytes(state) if state is not None else state_path.read_bytes()
+    ).hexdigest()
+
+
+def compute_anchors_hash(project_dir: Path) -> str:
+    cfg = _load_json_optional(project_dir / "story_config.json")
+    if not cfg:
+        return "none"
+    paths: set[str] = set()
+    for group in ("characters", "props", "locations"):
+        entries = cfg.get("anchors", {}).get(group, [])
+        if isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, dict) and item.get("localImage"):
+                    paths.add(str(item["localImage"]))
+    for set_cfg in cfg.get("setMaps", {}).values():
+        if isinstance(set_cfg, dict):
+            for plate in (set_cfg.get("masterPlates") or {}).values():
+                if plate:
+                    paths.add(str(plate))
+    h = hashlib.sha256()
+    for rel in sorted(paths):
+        p = project_dir / rel
+        if p.exists() and p.is_file():
+            h.update(f"{rel}:{_sha256_file(p)}\n".encode("utf-8"))
+        else:
+            h.update(f"{rel}:MISSING\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -88,6 +150,10 @@ def compute_audio_hash(project_dir: Path, ep_id: str) -> str | None:
     if not ep or not ep.get("scenes"):
         return None
     h = hashlib.sha256()
+    cfg = _load_json_optional(project_dir / "story_config.json")
+    if cfg and "audio" in cfg:
+        h.update(b"audio_cfg\0")
+        h.update(_canonical_json_bytes(cfg.get("audio")))
     for sc in sorted(ep["scenes"], key=lambda s: int(s.get("scene", 0))):
         num = int(sc.get("scene", 0))
         aud_rel = sc.get("audio", f"episodes/{ep_id}/audio/scene_{num:02d}.mp3")
@@ -98,19 +164,53 @@ def compute_audio_hash(project_dir: Path, ep_id: str) -> str | None:
     return h.hexdigest()
 
 
-def compute_video_hash(project_dir: Path, ep_id: str) -> str | None:
+def _sanitize_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_") or "Episode"
+
+
+def find_export_mp4(project_dir: Path, ep_id: str) -> Path | None:
     exports_dir = project_dir / "exports"
     if not exports_dir.exists():
         return None
-    ep_num = re.sub(r"\D", "", ep_id)
-    tag = f"E{int(ep_num):02d}" if ep_num else ep_id.upper()
+
+    manifest = _load_json_optional(project_dir / "season_manifest.json") or {}
+    cfg = _load_json_optional(project_dir / "story_config.json") or {}
+    _, ep = _load_episode(project_dir, ep_id)
+    season = int(manifest.get("season", 1))
+
+    ep_num_str = re.sub(r"\D", "", ep_id)
+    ep_num = int(ep["number"]) if (ep and "number" in ep) else (int(ep_num_str) if ep_num_str else None)
+
+    # 1. Exact expected export filename match
+    if ep and ep_num is not None and ep.get("title"):
+        series_title = cfg.get("projectTitle") or manifest.get("seriesTitle", "STORY")
+        expected = exports_dir / f"{_sanitize_filename(series_title)}_S{season:02d}E{ep_num:02d}_{_sanitize_filename(ep['title'])}.mp4"
+        if expected.exists():
+            return expected
+
+    # 2. Season+Episode bounded regex match, preferring most recently modified file
+    if ep_num is not None:
+        pat = re.compile(rf"(?:^|_)S{season:02d}E{ep_num:02d}(?:_|\.)", re.IGNORECASE)
+        candidates = [
+            p for p in exports_dir.glob("*.mp4")
+            if not p.name.startswith("TEST_") and pat.search(p.name)
+        ]
+        if candidates:
+            return max(candidates, key=lambda p: p.stat().st_mtime)
+
+    # 3. Fallback: episode ID bounded token match, preferring most recently modified
+    pat_fb = re.compile(rf"(?:^|_){re.escape(ep_id)}(?:_|\.)", re.IGNORECASE)
     candidates = [
-        p for p in sorted(exports_dir.glob("*.mp4"))
-        if not p.name.startswith("TEST_") and (tag in p.name.upper() or ep_id.upper() in p.name.upper())
+        p for p in exports_dir.glob("*.mp4")
+        if not p.name.startswith("TEST_") and pat_fb.search(p.name)
     ]
-    if not candidates:
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+def compute_video_hash(project_dir: Path, ep_id: str) -> str | None:
+    mp4 = find_export_mp4(project_dir, ep_id)
+    if mp4 is None:
         return None
-    mp4 = candidates[-1]
     h = hashlib.sha256()
     h.update(f"{mp4.name}:{_sha256_file(mp4)}\n".encode("utf-8"))
     srt = mp4.with_suffix(".srt")
@@ -122,6 +222,8 @@ def compute_video_hash(project_dir: Path, ep_id: str) -> str | None:
 def compute_all_hashes(project_dir: Path, ep_id: str) -> dict[str, str | None]:
     return {
         "script": compute_script_hash(project_dir, ep_id),
+        "state": compute_state_hash(project_dir),
+        "anchors": compute_anchors_hash(project_dir),
         "images": compute_images_hash(project_dir, ep_id),
         "audio": compute_audio_hash(project_dir, ep_id),
         "video": compute_video_hash(project_dir, ep_id),
@@ -148,18 +250,29 @@ def record_gate(
     gate_name: str,
     passed: bool,
     details: str = "",
+    report_path: str | None = None,
 ) -> Path:
     data = load_ledger(project_dir, ep_id)
     deps = GATE_DEPENDENCIES.get(gate_name, ("script",))
     cur = compute_all_hashes(project_dir, ep_id)
     recorded_hashes = {k: cur.get(k) for k in deps}
 
-    data.setdefault("gates", {})[gate_name] = {
+    entry: dict = {
         "passed": bool(passed),
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "hashes": recorded_hashes,
         "details": details,
     }
+    if report_path:
+        rp = Path(report_path)
+        if not rp.is_absolute():
+            rp = project_dir / rp
+        if not rp.exists() or rp.stat().st_size == 0:
+            raise FileNotFoundError(f"Gate evidence report not found or empty: {rp}")
+        entry["report"] = str(rp.relative_to(project_dir).as_posix()) if rp.is_relative_to(project_dir) else str(rp)
+        entry["report_sha256"] = _sha256_file(rp)
+
+    data.setdefault("gates", {})[gate_name] = entry
     p = ledger_path(project_dir, ep_id)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
@@ -213,6 +326,7 @@ def main() -> None:
     grp.add_argument("--pass", dest="passed", action="store_true")
     grp.add_argument("--fail", dest="passed", action="store_false")
     p_rec.add_argument("--details", default="", help="Optional short summary")
+    p_rec.add_argument("--report", default=None, help="Optional path to saved QC report markdown to hash as evidence")
 
     p_chk = sub.add_parser("check", help="Verify all required gates for a pipeline stage")
     p_chk.add_argument("--stage", choices=sorted(STAGE_REQUIREMENTS.keys()), default="export")
@@ -221,7 +335,7 @@ def main() -> None:
     project_dir = Path(args.project_dir).resolve()
 
     if args.cmd == "record":
-        out = record_gate(project_dir, args.episode, args.gate, args.passed, args.details)
+        out = record_gate(project_dir, args.episode, args.gate, args.passed, args.details, report_path=args.report)
         status = "PASS" if args.passed else "FAIL"
         print(f"[GATE-LEDGER] Recorded {args.gate}={status} in {out}")
         sys.exit(0)

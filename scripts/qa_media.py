@@ -35,6 +35,10 @@ Usage:
 
 from __future__ import annotations
 
+from _venv_bootstrap import ensure_plugin_venv
+
+ensure_plugin_venv()
+
 import argparse
 import hashlib
 import json
@@ -45,7 +49,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from gate_ledger import record_gate
+from gate_ledger import find_export_mp4, record_gate
 
 EMOTION_TAGS = ("gasp", "sigh", "chuckle", "laugh", "groan", "sniffle", "cough", "yawn")
 
@@ -57,7 +61,6 @@ _CONTRACTIONS: dict[str, str] = {
     "'re": " are",
     "'ve": " have",
     "'ll": " will",
-    "'d": " would",
     "'m": " am",
     "it's": "it is",
     "that's": "that is",
@@ -65,8 +68,6 @@ _CONTRACTIONS: dict[str, str] = {
     "here's": "here is",
     "what's": "what is",
     "who's": "who is",
-    "he's": "he is",
-    "she's": "she is",
     "let's": "let us",
 }
 
@@ -122,10 +123,13 @@ def _normalize_words(text: str) -> list[str]:
     clean = re.sub(r"<[a-zA-Z_]+>", " ", text)
     clean = clean.lower().replace("’", "'").replace("—", " ").replace("–", " ").replace("-", " ")
     for k, v in _CONTRACTIONS.items():
-        if k.startswith("'"):
+        if k.startswith("'") or k == "n't":
             clean = re.sub(rf"{re.escape(k)}\b", v, clean)
         else:
             clean = re.sub(rf"\b{re.escape(k)}\b", v, clean)
+    # Collapse remaining intra-word apostrophes (e.g. possessives: "steve's" -> "steves")
+    # so missing apostrophes in Whisper transcripts don't double-count as split tokens.
+    clean = re.sub(r"(?<=[a-z])'(?=[a-z])", "", clean)
     clean = re.sub(r"\b(\d{1,3})\b", lambda m: _int_to_words(int(m.group(1))), clean)
     clean = re.sub(r"[^a-z0-9\s]", " ", clean)
     return [w for w in clean.split() if w]
@@ -163,10 +167,19 @@ def _has_ngram_loop(words: list[str], min_repeats: int = 3) -> str | None:
     return None
 
 
+def _clean_anchor_label(raw: str) -> str:
+    # Strip trailing version suffixes like _v2 and convert snake_case to Title Case
+    cleaned = re.sub(r"_v\d+$", "", raw.strip(), flags=re.IGNORECASE)
+    cleaned = cleaned.replace("_", " ").strip()
+    if cleaned.islower():
+        cleaned = cleaned.title()
+    return cleaned
+
+
 def _build_proper_noun_prompt(project_dir: Path) -> str | None:
     """
-    Builds one short natural sentence containing character & location names from story_config.json
-    (under 224 Whisper tokens, avoiding comma-separated lists that can trigger Whisper loops).
+    Builds one short natural sentence containing proper character & prop names from story_config.json
+    (under 224 Whisper tokens, excluding internal location slugs like 'kitchen_day').
     """
     cfg_path = project_dir / "story_config.json"
     if not cfg_path.exists():
@@ -178,30 +191,41 @@ def _build_proper_noun_prompt(project_dir: Path) -> str | None:
 
     names: list[str] = []
     anchors = cfg.get("anchors", {})
-    for group in ("characters", "locations", "props"):
+    for group in ("characters", "props"):
         entries = anchors.get(group, {})
         if isinstance(entries, dict):
             for key, val in entries.items():
-                label = val.get("name") if isinstance(val, dict) else None
-                cand = (label or key).replace("_", " ").strip()
+                label = (val.get("name") or val.get("flowName")) if isinstance(val, dict) else None
+                cand = _clean_anchor_label(label or key)
                 if cand and cand not in names:
                     names.append(cand)
         elif isinstance(entries, list):
             for val in entries:
-                cand = (val.get("name") or val.get("id", "") if isinstance(val, dict) else str(val)).replace("_", " ").strip()
+                raw = (
+                    val.get("name") or val.get("flowName") or val.get("id", "")
+                    if isinstance(val, dict)
+                    else str(val)
+                )
+                cand = _clean_anchor_label(raw)
                 if cand and cand not in names:
                     names.append(cand)
 
-    title = str(cfg.get("title", "")).strip()
+    title = str(cfg.get("projectTitle") or cfg.get("title") or "").strip()
     selected = names[:12]
     if not selected and not title:
         return None
+
+    def _join_names(items: list[str]) -> str:
+        if len(items) == 1:
+            return items[0]
+        if len(items) == 2:
+            return f"{items[0]} and {items[1]}"
+        return ", ".join(items[:-1]) + f", and {items[-1]}"
+
     if selected and title:
-        return f"In the story {title}, the scene involves " + " and ".join(selected[:4]) + (
-            f", along with {' and '.join(selected[4:])}." if len(selected) > 4 else "."
-        )
+        return f"In the story {title}, the characters and key items include {_join_names(selected)}."
     if selected:
-        return "In this story, the scene involves " + " and ".join(selected) + "."
+        return f"In this story, the characters and key items include {_join_names(selected)}."
     return f"In the story {title}, the narrator speaks clearly."
 
 
@@ -262,6 +286,7 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         return [f"[IMG-DEPS]: Pillow and NumPy are required for --mode images ({exc})"], []
 
     seen_sha: dict[str, int] = {}
+    seen_sha_by_scene: dict[int, str] = {}
     seen_phash: list[tuple[int, int]] = []
 
     for sc in scenes:
@@ -286,6 +311,7 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             )
         else:
             seen_sha[digest] = num
+        seen_sha_by_scene[num] = digest
 
         # Decode, aspect ratio, resolution, blank/clipped check
         try:
@@ -315,7 +341,7 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                 ph = _compute_phash_64(im)
                 for prev_num, prev_ph in seen_phash:
                     dist = _hamming(ph, prev_ph)
-                    if dist <= 4 and digest != seen_sha.get(prev_num, ""):
+                    if dist <= 4 and digest != seen_sha_by_scene.get(prev_num, ""):
                         warnings.append(
                             f"Scene {num:02d} [IMG-DUP-NEAR]: very close visually to Scene {prev_num:02d} "
                             f"(pHash Hamming={dist}; OK if intentional frame-chained dialogue, otherwise verify)"
@@ -426,12 +452,17 @@ def qa_audio(
     project_dir: Path,
     ep_id: str,
     use_whisper: bool = True,
-    whisper_model_name: str = "small.en",
+    whisper_model_name: str | None = None,
     build_preview: bool = True,
 ) -> tuple[list[str], list[str], Path | None]:
     ep_path = project_dir / "episodes" / ep_id / "episode.json"
     if not ep_path.exists():
         return [f"Missing {ep_path}"], [], None
+
+    cfg_path = project_dir / "story_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
+    story_lang = str(cfg.get("language", "en")).strip().lower() or "en"
+    resolved_whisper_model = whisper_model_name or ("small.en" if story_lang.startswith("en") else "small")
 
     ep = json.loads(ep_path.read_text(encoding="utf-8-sig"))
     scenes = ep.get("scenes", [])
@@ -444,11 +475,12 @@ def qa_audio(
     if use_whisper:
         try:
             from faster_whisper import WhisperModel  # type: ignore
-            whisper_model = WhisperModel(whisper_model_name, device="cpu", compute_type="int8")
+            whisper_model = WhisperModel(resolved_whisper_model, device="cpu", compute_type="int8")
             initial_prompt = _build_proper_noun_prompt(project_dir)
         except Exception as exc:
-            warnings.append(
-                f"[WHISPER] faster-whisper unavailable ({exc}); install with `pip install faster-whisper` or pass --no-whisper."
+            errors.append(
+                f"[WHISPER-MISSING]: faster-whisper is enabled by default but unavailable ({exc}); "
+                f"re-run install.ps1/install.sh (or pass --no-whisper explicitly to bypass ASR)"
             )
 
     for sc in scenes:
@@ -502,7 +534,7 @@ def qa_audio(
             segs, _ = whisper_model.transcribe(
                 pcm_16k,
                 beam_size=1,
-                language="en",
+                language=story_lang.split("-")[0],
                 vad_filter=True,
                 condition_on_previous_text=False,
                 initial_prompt=initial_prompt,
@@ -558,16 +590,7 @@ def qa_audio(
 
 
 def _find_export_mp4(project_dir: Path, ep_id: str) -> Path | None:
-    exports_dir = project_dir / "exports"
-    if not exports_dir.exists():
-        return None
-    ep_num = re.sub(r"\D", "", ep_id)
-    tag = f"E{int(ep_num):02d}" if ep_num else ep_id.upper()
-    candidates = [
-        p for p in sorted(exports_dir.glob("*.mp4"))
-        if not p.name.startswith("TEST_") and (tag in p.name.upper() or ep_id.upper() in p.name.upper())
-    ]
-    return candidates[-1] if candidates else None
+    return find_export_mp4(project_dir, ep_id)
 
 
 def _check_srt(srt_path: Path) -> tuple[list[str], list[str]]:
@@ -740,7 +763,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["images", "audio", "video", "both", "all"], default="both")
     parser.add_argument("--whisper", dest="use_whisper", action="store_true", default=True, help="Enable local faster-whisper ASR check (default: ON)")
     parser.add_argument("--no-whisper", dest="use_whisper", action="store_false", help="Skip faster-whisper ASR check")
-    parser.add_argument("--whisper-model", default="small.en", help="faster-whisper model size (default: small.en)")
+    parser.add_argument("--whisper-model", default=None, help="faster-whisper model size (default: small.en for English, small otherwise)")
     parser.add_argument("--no-preview", action="store_true", help="Skip generating concatenated _qa_preview.mp3 for Mode A review")
     parser.add_argument("--no-jitter", action="store_true", help="Skip vidstabdetect motion-jitter scan on video")
     args = parser.parse_args()
@@ -766,7 +789,7 @@ def main() -> None:
         )
         all_errors.extend(e)
         all_warnings.extend(w)
-        record_gate(project_dir, args.episode, "audio_qa", passed=(len(e) == 0), details=f"{len(e)} errors, {len(w)} warnings (whisper={args.whisper_model if args.use_whisper else 'off'})")
+        record_gate(project_dir, args.episode, "audio_qa", passed=(len(e) == 0), details=f"{len(e)} errors, {len(w)} warnings (whisper={(args.whisper_model or 'auto') if args.use_whisper else 'off'})")
 
     if args.mode in ("video", "both", "all"):
         e, w = qa_video(project_dir, args.episode, check_jitter=not args.no_jitter)

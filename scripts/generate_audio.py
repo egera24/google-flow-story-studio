@@ -3,10 +3,12 @@ Google Flow Story Studio — Multi-Character Expressive Storytelling Narration G
 Supports:
   1. "kokoro" (DEFAULT) — 100% OFFLINE Kokoro-82M via kokoro-onnx (warm audiobook cadence,
      distinct character voices, voice blending, natural sentence/clause pauses, zero rate limits).
-  2. "edge_tts" (FALLBACK) — Cloud Microsoft neural voices upgraded with per-character casting.
+  2. "orpheus" (EXPRESSIVE GPU) — 100% OFFLINE Orpheus 3B via Vulkan llama-server + SNAC 24kHz
+     with native inline emotion tags (<gasp>, <sigh>, <chuckle>, <laugh>, etc.).
+  3. "edge_tts" (FALLBACK) — Cloud Microsoft neural voices upgraded with per-character casting.
 
-Reads audio.engine and audio.cast from <project_dir>/story_config.json and maps each
-scene's "speaker" field ("narrator", "steve", "crumb", "clara", etc.) to its own voice!
+Reads audio.engine and audio.cast / orpheusCast / edgeCast from <project_dir>/story_config.json
+and maps each scene's "speaker" field ("narrator", "steve", "crumb", "clara", etc.) to its own voice!
 
 Usage:
     python generate_audio.py <project_dir> <ep01>
@@ -17,9 +19,14 @@ Usage:
 
 from __future__ import annotations
 
+from _venv_bootstrap import ensure_plugin_venv
+
+ensure_plugin_venv()
+
 import argparse
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +34,12 @@ import urllib.request
 from pathlib import Path
 
 from lint_prompts import lint_episode
+
+EMOTION_TAG_RE = re.compile(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>\s*", re.IGNORECASE)
+
+
+def _strip_emotion_tags(text: str) -> str:
+    return EMOTION_TAG_RE.sub("", text).strip()
 
 KOKORO_RELEASE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 KOKORO_MODEL_FILE = "kokoro-v1.0.onnx"
@@ -181,8 +194,9 @@ def generate_kokoro(
 
             try:
                 voice_val = resolve_kokoro_voice(kokoro, voice_spec)
+                spoken = _strip_emotion_tags(sc.get("speechText") or sc.get("text", ""))
                 samples, sr = kokoro.create(
-                    sc["text"].strip(),
+                    spoken,
                     voice=voice_val,
                     speed=speed,
                     lang=lang,
@@ -246,7 +260,8 @@ async def generate_edge(
         rate = prof.get("rate", default_rate)
         pitch = prof.get("pitch", default_pitch)
 
-        ok = await synth_edge_scene(sc["text"].strip(), voice, rate, pitch, out_path)
+        spoken = _strip_emotion_tags(sc.get("speechText") or sc.get("text", ""))
+        ok = await synth_edge_scene(spoken, voice, rate, pitch, out_path)
         if ok:
             print(f"  [OK] {out_path.name} ({speaker} -> {voice})")
             ok_count += 1
@@ -296,6 +311,8 @@ def generate_episode_audio(
 
     target_total = len(only_scenes) if only_scenes is not None else len(scenes)
     print(f"Finished: {ok_count}/{target_total} scenes ready. Failed: {failed}")
+    if failed:
+        sys.exit(1)
 
 
 def main() -> None:

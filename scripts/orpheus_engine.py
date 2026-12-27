@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import platform
 import re
+import shutil
+import socket
 import subprocess
 import time
 import urllib.request
@@ -34,6 +36,10 @@ def ensure_llama_server(orpheus_dir: Path) -> Path:
     for p in bin_dir.rglob(exe_name):
         if p.is_file():
             return p
+
+    on_path = shutil.which("llama-server")
+    if on_path:
+        return Path(on_path)
 
     bin_dir.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(LLAMA_RELEASES_API, headers={"User-Agent": "google-flow-story-studio"})
@@ -95,6 +101,27 @@ def _server_healthy(port: int) -> bool:
         return False
 
 
+def _is_orpheus_server(port: int) -> bool:
+    """Returns True only if the healthy server on `port` is actually serving an Orpheus model."""
+    if not _server_healthy(port):
+        return False
+    for endpoint in ("/v1/models", "/props"):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{endpoint}", timeout=1.5) as r:
+                body = r.read().decode("utf-8", errors="ignore").lower()
+                if "orpheus" in body:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 def _trim_silence(samples, sr: int = 24000, threshold_db: float = -42.0, pad_start_ms: int = 30, pad_end_ms: int = 140):
     """Trim dead leading/trailing silence while keeping natural breath/decay padding."""
     import numpy as np
@@ -119,6 +146,30 @@ def _trim_silence(samples, sr: int = 24000, threshold_db: float = -42.0, pad_sta
     return samples[start_sample:end_sample]
 
 
+def decode_orpheus_token_frames(raw: str) -> tuple[list[int], list[int], list[int]]:
+    """
+    Converts Orpheus <custom_token_N> output into aligned SNAC (l0, l1, l2) code lists.
+    Groups tokens into 7-token frames BEFORE range validation so a single out-of-range
+    glitched token drops only its own 7-token frame instead of shifting all subsequent
+    frames across SNAC hierarchy levels.
+    """
+    token_nums = [int(m.group(1)) for m in CUSTOM_TOKEN_RE.finditer(raw) if int(m.group(1)) >= 10]
+    l0: list[int] = []
+    l1: list[int] = []
+    l2: list[int] = []
+    for base in range(0, (len(token_nums) // 7) * 7, 7):
+        frame = [token_nums[base + slot] - 10 - (slot * 4096) for slot in range(7)]
+        if all(0 <= c < 4096 for c in frame):
+            l0.append(frame[0])
+            l1.append(frame[1])
+            l2.append(frame[2])
+            l2.append(frame[3])
+            l1.append(frame[4])
+            l2.append(frame[5])
+            l2.append(frame[6])
+    return l0, l1, l2
+
+
 class OrpheusLocalSession:
     """Manages llama-server (Vulkan GPU) + SNAC (CPU) lifecycle cleanly so VRAM is freed on exit."""
 
@@ -138,7 +189,10 @@ class OrpheusLocalSession:
 
         self.snac_model = SNAC.from_pretrained("hubertsiuzdak/snac_24khz").eval().to("cpu")
 
-        if not _server_healthy(self.port):
+        if not _is_orpheus_server(self.port):
+            if _server_healthy(self.port):
+                # Another unrelated service is listening on self.port; pick a clean ephemeral port
+                self.port = _find_free_port()
             server_exe = ensure_llama_server(self.orpheus_dir)
             gguf_path = ensure_orpheus_gguf(self.orpheus_dir)
             print(f"Starting local Orpheus 3B Vulkan server on port {self.port}...")
@@ -221,29 +275,10 @@ class OrpheusLocalSession:
             if data.get("stop_type") != "limit":
                 break
 
-        # Filter out control tokens (< 10, e.g. <custom_token_1> start-of-speech) before framing
-        token_nums = [int(m.group(1)) for m in CUSTOM_TOKEN_RE.finditer(raw) if int(m.group(1)) >= 10]
-        # Convert Orpheus custom_token_N into SNAC 0..4095 codes (7 tokens per frame)
-        codes: list[int] = []
-        for idx, tok in enumerate(token_nums):
-            code = tok - 10 - ((idx % 7) * 4096)
-            if 0 <= code < 4096:
-                codes.append(code)
-
-        n_frames = len(codes) // 7
-        if n_frames < 2:
-            raise RuntimeError(f"Orpheus produced too few audio frames ({n_frames}) for text: {clean_text[:60]}")
-
-        l0, l1, l2 = [], [], []
-        for f in range(n_frames):
-            base = f * 7
-            l0.append(codes[base])
-            l1.append(codes[base + 1])
-            l2.append(codes[base + 2])
-            l2.append(codes[base + 3])
-            l1.append(codes[base + 4])
-            l2.append(codes[base + 5])
-            l2.append(codes[base + 6])
+        # Filter out control tokens (< 10) and decode strictly aligned 7-token SNAC frames
+        l0, l1, l2 = decode_orpheus_token_frames(raw)
+        if len(l0) < 2:
+            raise RuntimeError(f"Orpheus produced too few audio frames ({len(l0)}) for text: {clean_text[:60]}")
 
         with torch.inference_mode():
             t_codes = [

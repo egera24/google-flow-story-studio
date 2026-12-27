@@ -27,11 +27,12 @@ Support all three authoring modes seamlessly:
 ## Step 2 — Mandatory Pre-Flight Lint & Gate 0 `story-critic` (BEFORE Google Flow)
 1. **Run the deterministic linter first:**
    ```powershell
-   python "<plugin_dir>/scripts/lint_prompts.py" "<project_dir>" epXX
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/lint_prompts.py" "<project_dir>" epXX
    ```
-   Fix every reported error (IP keywords, geography contradictions, anchor IDs, TTS traps) and review `[AI-SLOP]`, `[PACING]`, and `[DIALOGUE-RATIO]` warnings.
+   *(On macOS/Linux use `<plugin_dir>/.venv/bin/python`; add `--authoring-mode user_written` for user-written scripts to skip AI-slop/pacing nags.)*
+   Fix every reported error (schema, speaker-cast mismatches, IP keywords, geography contradictions, anchor IDs, TTS traps) and review `[AI-SLOP]`, `[PACING]`, and `[DIALOGUE-RATIO]` warnings.
 2. **Run Gate 0 — `story-critic` Subagent (ALL authoring modes):**
-   Invoke `story-critic` using **`Model` = `story_config.json -> qualityControl.criticModel`** (default **`Gemini Helium (High)`** when writing with Neon; fallback **`Gemini Hydrogen (High)`** from `criticFallbackModel`). Never inherit the writer's model.
+   Invoke `story-critic` using the first model in `story_config.json -> qualityControl.criticModelPreference` (or `criticModel` / `criticFallbackModel`) whose family differs from your active writer model. Never `inherit` the writer's model.
    - **AI-Written / Co-Written (`Mode B — Episode Script Audit`):** If verdict is `REVISE`, fix ONLY the flagged Blocking defects while preserving the lines listed under *"What Works (Preserve These!)"* (cap total revision loops at `qualityControl.maxScriptRevisionPasses`, default `2`).
    - **User-Written (`Mode C — Read-Only, Zero-Rewrite Continuity Audit`):** Audits **only** objective continuity (timeline handoff, `story_state.json` epistemic integrity, prop/blocking/set contradictions, and visual prompt stageability) with **zero prose rewrites**. If Mode C returns `AUTHOR_REVIEW`, present the margin-notes table to the user so they decide which items to edit surgically vs. keep as intentional choices.
    - Once Gate 0 passes (or the user confirms Mode C notes), stamp the fail-closed gate ledger:
@@ -50,7 +51,7 @@ Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scen
   - **Frame-Chaining:** For consecutive shots on the exact same camera angle (e.g., two dialogue beats in a row), attach the **previous approved scene** as the base image so background pixels stay 100% locked.
   - **Edit, Don't Re-Roll:** If a generated card is ~80% right (correct set, props, and colors, but wrong hand or expression), use Google Flow's card edit/modify workflow on that exact image instead of re-rolling from scratch.
 - **2-Retry Cap & Cleanup:** If a card fails with a warning/third-party filter block (`Failed` / `Sikertelen`), immediately delete it via the trash/delete action (`Delete` / `Törlés`). Retry at most **2 times** with wider three-quarter framing and calmer wording. Leave `0` failed cards in the gallery.
-- Copy downloaded images into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
+- **Browser Sandbox Staging:** If uploading a local frame or Master Set Plate not already in Google Flow's cloud picker, stage a copy at `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` before calling `browser` (remember `uploads/` clears after each subagent turn). Copy all downloaded images from the browser download sandbox into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
 
 ## Step 4 — Deterministic Image Pre-Check + Mandatory Two-Gate Visual QC (Parallel)
 1. **Run the zero-cost deterministic image pre-check first:**
@@ -61,9 +62,9 @@ Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scen
 2. **Launch BOTH bundled visual QC subagents in parallel on 100% of the episode's images** (passing `Model` from `story_config.json -> qualityControl.criticModel` when configured):
    - **`continuity-inspector` (Gate 1 — Continuity & Physics):** Reads ALL local anchor images from `story_config.json` first, then checks character silhouettes, prop hardware/counts, set geography, surface-contact gravity (no floating objects), character footing/leverage, and relative scale.
    - **`story-alignment-reviewer` (Gate 2 — Story & Staging):** Compares every frame side-by-side with its exact `episode.json` narration text as a first-time viewer (no confusing invisible POVs, exact narrated actions/props, mood match).
-3. Regenerate any Critical/High flagged scenes, re-run `qa_media.py --mode images`, re-verify fixed scenes side-by-side against anchors, save the QC summary in `episodes/epXX/`, and stamp the fail-closed gate ledger:
+3. Regenerate any Critical/High flagged scenes, re-run `qa_media.py --mode images`, re-verify fixed scenes side-by-side against anchors, save the QC summary to `episodes/epXX/QC_REPORT.md`, and stamp the fail-closed gate ledger (with `--report` evidence hash):
    ```powershell
-   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record visual_qc --pass --details "Gates 1 & 2 PASS"
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record visual_qc --pass --details "Gates 1 & 2 PASS" --report episodes/epXX/QC_REPORT.md
    ```
 
 ## Step 5 — Generate Free Narration Audio, Run Always-On Audio QA (Gate 3A), Update `story_state.json`, & Pause
@@ -78,7 +79,7 @@ Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scen
    ```
    This runs DSP checks + **default-ON `faster-whisper` (`small.en` `int8`)** ASR verification (literal emotion-tag leaks, multi-word loops, length ratios, normalized WER with proper-noun `initial_prompt`), stamps `audio_qa`, and auto-generates `episodes/epXX/audio/_qa_preview.mp3` + `_qa_preview_map.json`.
    - Regenerate any scenes with Blocking errors (`--scenes N,M --force`) and re-run `qa_media.py --mode audio`.
-   - **Always invoke `media-qa-reviewer` (Mode A)** using `criticModel` / `criticFallbackModel` to listen to `_qa_preview.mp3` in **1 single `read_file` (`AudioOptions`) call** alongside `_qa_preview_map.json`. Once Mode A returns `PASS`, stamp the ledger:
+   - **Always invoke `media-qa-reviewer` (Mode A)** using a cross-model critic from `criticModelPreference` to listen to `_qa_preview.mp3` in **1 single `read_file` (`AudioOptions`) call** with explicit `StartTime: 0, EndTime: <ceil(total_duration_sec * 1000) + 1000>` alongside `_qa_preview_map.json`. Once Mode A returns `PASS`, stamp the ledger:
      ```powershell
      "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record audio_review --pass --details "Mode A PASS"
      ```

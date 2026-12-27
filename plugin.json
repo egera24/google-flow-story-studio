@@ -1,13 +1,13 @@
 {
   "name": "google-flow-story-studio",
   "displayName": "Google Flow Story Studio",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "End-to-end visual storytelling studio for Google Flow: Write-Backwards 3-Pass Writers' Room, persistent story_state.json world-state & clue ledger, fail-closed SHA-256 gate_ledger.py enforcement, Four-Gate Cross-Model QC (Gate 0 story-critic, Gate 1 continuity-inspector, Gate 2 story-alignment-reviewer, Gate 3 media-qa-reviewer + qa_media.py with image pHash pre-check, default-ON faster-whisper small.en ASR, and _qa_preview.mp3 review), OpenGL GPU bicubic camera shader (moderngl), zero-cost prompt/anti-slop/TTS linting, and zero-credit YouTube 1080p MP4 + SRT export.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/egera24/google-flow-story-studio",
   "suggestedPrompts": [
     "Start a new Google Flow story project with consistent characters and props",
-    "Produce Episode 1 with Two-Gate continuity and story-alignment QC",
+    "Produce Episode 1 with Four-Gate continuity, story-alignment, and media QC",
     "Export Episode 1 to a YouTube-ready 1080p MP4 with SRT subtitles"
   ]
 }

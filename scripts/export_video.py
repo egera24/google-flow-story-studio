@@ -5,8 +5,8 @@ Reads project styling, colors, and audio defaults from <project_dir>/story_confi
 Features:
 - Portable across Windows, macOS, and Linux (auto-detects system fonts)
 - Optional 5-6s dramatic Cold-Open Tease + 2.2s Title Card
-- True Float32 Sub-Pixel Bicubic Ken Burns motion (PyTorch grid_sample / NumPy fallback
-  piped to FFmpeg — 0.000 px jitter, cosine ease-in/out, zero zoompan integer shudder)
+- True Float32 Sub-Pixel Bicubic Ken Burns motion (OpenGL 3.3 GPU shader via moderngl,
+  with PyTorch CPU bicubic / NumPy CPU bilinear fallbacks — 0.000 px jitter, cosine ease-in/out)
 - Viewer-friendly motion (no jarring oscillatory screen-shake; rock-steady static holds)
 - Clean audio with zero harsh procedural SFX:
     --audio-mode gentle_music   (whisper-soft low-passed 1.4 kHz auto-ducked ambient music)
@@ -21,12 +21,16 @@ Usage:
 
 from __future__ import annotations
 
+from _venv_bootstrap import ensure_plugin_venv
+
+ensure_plugin_venv()
+
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 import platform
+import queue
 import re
 import struct
 import subprocess
@@ -303,11 +307,14 @@ DANGLING_WORDS = {
 }
 
 
-def _balance_two_lines(phrase: str, max_line: int = 42) -> str:
-    """Wrap a <= ~84-char phrase into 1 or 2 balanced lines without ending line 1 on a dangling word."""
+def _balance_two_lines(phrase: str, max_line: int = 42) -> list[str]:
+    """
+    Wrap a phrase into 1 or 2 balanced lines without ending line 1 on a dangling word.
+    Returns a list of 1+ broadcast subtitle blocks (never silently truncating words).
+    """
     phrase = phrase.strip()
     if len(phrase) <= max_line:
-        return phrase
+        return [phrase]
     words = phrase.split()
     best_split = None
     best_score = 1e9
@@ -326,9 +333,10 @@ def _balance_two_lines(phrase: str, max_line: int = 42) -> str:
             best_score = score
             best_split = (l1, l2)
     if best_split:
-        return f"{best_split[0]}\n{best_split[1]}"
-    # Fallback greedy wrap if a single word is unusually long
-    lines, cur = [], ""
+        return [f"{best_split[0]}\n{best_split[1]}"]
+    # Fallback greedy wrap grouped into 2-line blocks so zero words are ever dropped
+    lines: list[str] = []
+    cur = ""
     for w in words:
         if not cur:
             cur = w
@@ -339,7 +347,7 @@ def _balance_two_lines(phrase: str, max_line: int = 42) -> str:
             cur = w
     if cur:
         lines.append(cur)
-    return "\n".join(lines[:2])
+    return ["\n".join(lines[idx : idx + 2]) for idx in range(0, len(lines), 2)]
 
 
 def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> list[str]:
@@ -347,7 +355,7 @@ def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> li
     Broadcast / Netflix-style grammatical subtitle chunker:
     1. Splits on sentence boundaries (. ! ?) first, then clause boundaries (, ; —) if needed.
     2. Never ends a subtitle block on a dangling article/preposition ('the', 'a', 'her', etc.).
-    3. Balances 2-line cards evenly so there are zero 1-word orphan blocks.
+    3. Iteratively splits overlong clauses so zero words are ever truncated.
     """
     max_block = max_line * max_lines - 4  # ~80 chars comfortable 2-line cap
     # Step 1: Split into sentences preserving punctuation
@@ -374,17 +382,19 @@ def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> li
         if cur:
             segments.append(cur)
 
-    # Step 3: Split any single clause still > max_block at a balanced non-dangling word boundary
+    # Step 3: Iteratively split any single clause still > max_block at a balanced non-dangling word boundary
     final_segs: list[str] = []
-    for seg in segments:
-        if len(seg) <= max_block:
+    pending = list(segments)
+    while pending:
+        seg = pending.pop(0)
+        words = seg.split()
+        if len(seg) <= max_block or len(words) < 2:
             final_segs.append(seg)
             continue
-        words = seg.split()
         mid = len(words) // 2
         best_i = mid
         best_pen = 1e9
-        for i in range(max(2, mid - 4), min(len(words) - 1, mid + 5)):
+        for i in range(max(1, mid - 4), min(len(words), mid + 5)):
             l1 = " ".join(words[:i])
             l2 = " ".join(words[i:])
             last_w = re.sub(r"[^a-z]", "", words[i - 1].lower())
@@ -392,10 +402,12 @@ def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> li
             if pen < best_pen:
                 best_pen = pen
                 best_i = i
-        final_segs.append(" ".join(words[:best_i]))
-        final_segs.append(" ".join(words[best_i:]))
+        left_part = " ".join(words[:best_i])
+        right_part = " ".join(words[best_i:])
+        pending.insert(0, right_part)
+        pending.insert(0, left_part)
 
-    # Step 4: Merge tiny adjacent sentences (<= 22 chars) into previous/next if they fit cleanly
+    # Step 4: Merge tiny adjacent sentences (<= 24 chars) into previous/next if they fit cleanly
     merged: list[str] = []
     for seg in final_segs:
         if merged and len(merged[-1]) + 1 + len(seg) <= max_block and (len(seg) <= 24 or len(merged[-1]) <= 24):
@@ -403,7 +415,10 @@ def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> li
         else:
             merged.append(seg)
 
-    return [_balance_two_lines(seg, max_line=max_line) for seg in merged]
+    out_blocks: list[str] = []
+    for seg in merged:
+        out_blocks.extend(_balance_two_lines(seg, max_line=max_line))
+    return out_blocks
 
 
 def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
@@ -527,10 +542,35 @@ def _probe_gl_renderer() -> str | None:
         return None
 
 
+def _release_gl_pipeline() -> None:
+    state = getattr(_GL_LOCAL, "state", None)
+    if state is None:
+        return
+    try:
+        state["fbo"].release()
+    except Exception:
+        pass
+    try:
+        state["vao"].release()
+    except Exception:
+        pass
+    try:
+        state["prog"].release()
+    except Exception:
+        pass
+    try:
+        state["ctx"].release()
+    except Exception:
+        pass
+    _GL_LOCAL.state = None
+
+
 def _get_gl_pipeline(width: int, height: int):
     state = getattr(_GL_LOCAL, "state", None)
-    if state is not None and state["size"] == (width, height):
-        return state
+    if state is not None:
+        if state["size"] == (width, height):
+            return state
+        _release_gl_pipeline()
     ctx = _mgl.create_standalone_context()
     prog = ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_FRAG_SRC)
     quad = _np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype=_np.float32)
@@ -922,10 +962,15 @@ def render_end_card(
 
 
 def select_cold_open_scenes(scenes: list[dict], ep_data: dict) -> tuple[list[dict], dict]:
-    if "coldOpen" in ep_data:
+    if not scenes:
+        raise ValueError("Cannot select cold-open scenes from an empty episode.")
+    if "coldOpen" in ep_data and isinstance(ep_data["coldOpen"], dict):
         co = ep_data["coldOpen"]
         by_num = {int(s["scene"]): s for s in scenes}
-        return [by_num[n] for n in co["shotScenes"] if n in by_num], by_num[co["voiceScene"]]
+        shots = [by_num[n] for n in co.get("shotScenes", []) if n in by_num]
+        voice_sc = by_num.get(co.get("voiceScene"))
+        if shots and voice_sc is not None:
+            return shots, voice_sc
 
     cold_scenes = [s for s in scenes if s.get("mood") == "cold"]
     hook_voice = next((s for s in cold_scenes if s.get("speaker") != "narrator"), None)
@@ -983,6 +1028,7 @@ def export_episode(
         audio_mode = cfg.get("audio", {}).get("defaultAudioMode", "gentle_music")
 
     series_title = cfg.get("projectTitle") or manifest.get("seriesTitle", "STORY")
+    season_num = int(manifest.get("season", 1))
     ep_num = int(ep_data["number"])
     ep_title = ep_data["title"]
     scenes = ep_data["scenes"]
@@ -993,12 +1039,16 @@ def export_episode(
             next_ep_label = f"NEXT: EP {ep_num + 1:02d} — {ep_m['title'].upper()}"
             break
 
-    base_name = f"{sanitize_filename(series_title)}_S01E{ep_num:02d}_{sanitize_filename(ep_title)}"
+    base_name = f"{sanitize_filename(series_title)}_S{season_num:02d}E{ep_num:02d}_{sanitize_filename(ep_title)}"
     out_mp4 = exports_dir / f"{base_name}.mp4"
     out_srt = exports_dir / f"{base_name}.srt"
     font_title, font_sub, font_body = resolve_fonts()
 
-    print(f"=== Exporting {series_title} S01E{ep_num:02d}: {ep_title} ===")
+    # Probe OpenGL once upfront BEFORE Cold Open so headless/VM hosts fall back cleanly
+    gl_renderer = _probe_gl_renderer()
+    use_gpu_shader = gl_renderer is not None
+
+    print(f"=== Exporting {series_title} S{season_num:02d}E{ep_num:02d}: {ep_title} ===")
     print(f"Scenes: {len(scenes)} | Cold Open: {'ON' if enable_cold_open else 'OFF'} | Audio: {audio_mode} | Encoder: {enc_label} | Workers: {workers} | Supersample: {upscale_w}px")
 
     with tempfile.TemporaryDirectory(prefix=f"flowstory_{ep_id}_") as tmp_str:
@@ -1020,16 +1070,21 @@ def export_episode(
             print(f"[1/5] Rendering Cold-Open Tease ({tease_total:.2f}s) + Title Card...")
             voice_tracks.append((0.20, hook_audio))
             speech_spans.append((0.20, 0.20 + hook_dur))
-            srt_cues.append((0.20, 0.20 + hook_dur, hook_voice_sc["text"]))
+            srt_cues.append((0.20, 0.20 + hook_dur, hook_voice_sc.get("text") or hook_voice_sc.get("speechText", "")))
             mood_spans.append((0.0, tease_total, "cold"))
 
-            for idx, sh in enumerate(tease_shots):
-                cpath = tmp / f"clip_cold_{idx:02d}.mp4"
-                render_image_clip(
-                    project_dir / sh["image"], cpath, shot_dur, "zoom-in",
-                    width, height, fps, upscale_w, inter_enc, fade_in=0.25 if idx == 0 else 0.0,
-                )
-                clip_paths.append(cpath)
+            try:
+                for idx, sh in enumerate(tease_shots):
+                    cpath = tmp / f"clip_cold_{idx:02d}.mp4"
+                    render_image_clip(
+                        project_dir / sh["image"], cpath, shot_dur, "zoom-in",
+                        width, height, fps, upscale_w, inter_enc,
+                        fade_in=0.25 if idx == 0 else 0.0,
+                        use_gpu_shader=use_gpu_shader,
+                    )
+                    clip_paths.append(cpath)
+            finally:
+                _release_gl_pipeline()
             cursor += tease_total
 
             title_dur = 2.2
@@ -1042,8 +1097,6 @@ def export_episode(
             mood_spans.append((cursor, cursor + title_dur, "cold"))
             cursor += title_dur
 
-        gl_renderer = _probe_gl_renderer()
-        use_gpu_shader = gl_renderer is not None
         eff_workers = min(workers, 2) if use_gpu_shader else workers
         motion_label = f"OpenGL 3.3 GPU ({gl_renderer})" if use_gpu_shader else ("PyTorch CPU bicubic" if _torch is not None else "NumPy CPU bilinear")
         print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes ({motion_label}, {eff_workers} worker(s))...")
@@ -1056,7 +1109,7 @@ def export_episode(
             aud_path = project_dir / sc["audio"]
             aud_dur = probe_duration(aud_path)
             lead_in = 0.22
-            tail_pad = 0.90 if sc_num == len(scenes) else 0.40
+            tail_pad = 0.90 if idx == len(scenes) - 1 else 0.40
             scene_dur = lead_in + aud_dur + tail_pad
 
             fade_in = 0.35 if (idx == 0 or (prev_mood is not None and prev_mood != mood)) else 0.0
@@ -1070,7 +1123,7 @@ def export_episode(
             voice_start = cursor + lead_in
             voice_tracks.append((voice_start, aud_path))
             speech_spans.append((voice_start, voice_start + aud_dur))
-            srt_cues.append((voice_start, voice_start + aud_dur, sc["text"]))
+            srt_cues.append((voice_start, voice_start + aud_dur, sc.get("text") or sc.get("speechText", "")))
             if mood_spans and mood_spans[-1][2] == mood and abs(mood_spans[-1][1] - cursor) < 0.05:
                 mood_spans[-1] = (mood_spans[-1][0], cursor + scene_dur, mood)
             else:
@@ -1078,19 +1131,43 @@ def export_episode(
             cursor += scene_dur
             prev_mood = mood
 
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            if not use_gpu_shader and _torch is not None:
-                _torch.set_num_threads(max(1, (os.cpu_count() or 4) // max(1, eff_workers)))
-            futs = {
-                pool.submit(
-                    render_image_clip, img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo, use_gpu_shader
-                ): (sc_n, dur, cam, md)
-                for (sc_n, img_p, out_p, dur, cam, fi, fo, md) in scene_jobs
-            }
-            for fut in as_completed(futs):
-                sc_n, dur, cam, md = futs[fut]
-                fut.result()
-                print(f"  Scene {sc_n:02d}/{len(scenes)} done ({dur:.1f}s, {cam}, {md})")
+        if not use_gpu_shader and _torch is not None:
+            _torch.set_num_threads(max(1, (os.cpu_count() or 4) // max(1, eff_workers)))
+
+        job_q: queue.Queue = queue.Queue()
+        for job in scene_jobs:
+            job_q.put(job)
+        worker_errors: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def _scene_worker() -> None:
+            try:
+                while True:
+                    try:
+                        sc_n, img_p, out_p, dur, cam, fi, fo, md = job_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        render_image_clip(
+                            img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo, use_gpu_shader
+                        )
+                        print(f"  Scene {sc_n:02d}/{len(scenes)} done ({dur:.1f}s, {cam}, {md})")
+                    finally:
+                        job_q.task_done()
+            except BaseException as exc:
+                with err_lock:
+                    worker_errors.append(exc)
+            finally:
+                # Guarantee each worker releases its thread-local OpenGL context on its owning thread
+                _release_gl_pipeline()
+
+        threads = [threading.Thread(target=_scene_worker, daemon=True) for _ in range(eff_workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if worker_errors:
+            raise worker_errors[0]
 
         end_dur = 7.5
         print(f"[3/5] Rendering YouTube End Screen ({end_dur:.1f}s)...")
@@ -1124,7 +1201,9 @@ def export_episode(
             f"{''.join(mix_labels)}amix=inputs={len(voice_tracks)}:duration=longest:normalize=0,"
             f"apad=whole_dur={total_dur:.3f}[vout]"
         )
-        voice_cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-c:a", "pcm_s16le", str(voice_wav)])
+        fc_script = tmp / "voice_fc.txt"
+        fc_script.write_text(";\n".join(filter_parts), encoding="utf-8")
+        voice_cmd.extend(["-filter_complex_script", str(fc_script), "-map", "[vout]", "-c:a", "pcm_s16le", str(voice_wav)])
         run_cmd(voice_cmd)
 
         premix_wav = tmp / "premix.wav"
@@ -1212,9 +1291,21 @@ def main() -> None:
         out_test = project_dir / "exports" / f"TEST_{args.episode}_scene_{args.test_scene:02d}_subpixel.mp4"
         out_test.parent.mkdir(parents=True, exist_ok=True)
         cam = sc.get("camera", "zoom-in")
-        engine = "PyTorch float32 bicubic" if _torch is not None else ("NumPy float32 bilinear" if _np is not None else "FFmpeg zoompan fallback")
+        gl_renderer = _probe_gl_renderer()
+        use_gpu_shader = gl_renderer is not None
+        engine = (
+            f"OpenGL 3.3 GPU ({gl_renderer})"
+            if use_gpu_shader
+            else ("PyTorch float32 bicubic" if _torch is not None else ("NumPy float32 bilinear" if _np is not None else "FFmpeg zoompan fallback"))
+        )
         print(f"Rendering 5.0s test clip ({engine} -> {enc_label}, camera={cam})...")
-        render_image_clip(project_dir / sc["image"], out_test, 5.0, cam, width, height, fps, 3840, final_enc)
+        try:
+            render_image_clip(
+                project_dir / sc["image"], out_test, 5.0, cam, width, height, fps, 3840, final_enc,
+                use_gpu_shader=use_gpu_shader,
+            )
+        finally:
+            _release_gl_pipeline()
         print(f"DONE! Test clip: {out_test}")
         return
     export_episode(project_dir, args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers, args.skip_gates)

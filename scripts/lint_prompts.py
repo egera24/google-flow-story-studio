@@ -46,7 +46,15 @@ DEFAULT_SLOP_PHRASES = [
 ]
 
 
-def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
+VALID_CAMERAS = {"zoom-in", "zoom-out", "pan-left", "pan-right", "static", "shake"}
+EMOTION_TAG_RE = re.compile(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", re.IGNORECASE)
+
+
+def lint_episode(
+    project_dir: Path,
+    ep_id: str,
+    authoring_mode: str | None = None,
+) -> tuple[list[str], list[str]]:
     cfg_path = project_dir / "story_config.json"
     ep_path = project_dir / "episodes" / ep_id / "episode.json"
 
@@ -63,6 +71,14 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
 
+    mode = (authoring_mode or cfg.get("authoringMode") or "ai").strip().lower()
+    is_user_written = mode in ("user_written", "user-written", "user")
+
+    if "number" not in ep:
+        errors.append("Episode [SCHEMA]: missing required top-level 'number' field")
+    if not str(ep.get("title", "")).strip():
+        errors.append("Episode [SCHEMA]: missing required top-level 'title' field")
+
     vstyle = cfg.get("visualStyle", {})
     forbidden = [k.lower() for k in vstyle.get("forbiddenKeywords", []) if k]
     risk_words = [k.lower() for k in vstyle.get("soloCloseupRiskWords", []) if k]
@@ -71,16 +87,35 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     slop_phrases = [
         p.lower() for p in qc_cfg.get("bannedSlopPhrases", DEFAULT_SLOP_PHRASES) if p
     ]
-    max_words_per_scene = int(qc_cfg.get("maxWordsPerScene", 28))
-    min_dialogue_ratio = float(qc_cfg.get("minDialogueRatio", 0.35))
+    max_words_per_scene = int(qc_cfg.get("maxWordsPerScene", 25))
+    min_dialogue_ratio = float(qc_cfg.get("minDialogueRatio", 0.40))
     has_multi_cast = len(cfg.get("anchors", {}).get("characters", [])) >= 2
 
-    # Collect configured anchor IDs for optional attachment checks
+    # Audio cast & non-verbal character validation
+    audio_cfg = cfg.get("audio", {})
+    audio_engine = str(audio_cfg.get("engine", "kokoro")).strip().lower()
+    if audio_engine == "orpheus":
+        active_cast = {k.lower() for k in audio_cfg.get("orpheusCast", {}).keys()}
+    elif audio_engine == "kokoro":
+        active_cast = {k.lower() for k in audio_cfg.get("cast", {}).keys()}
+    else:
+        active_cast = {k.lower() for k in audio_cfg.get("edgeCast", {}).keys()}
+
+    # Collect configured anchor IDs, promptAliases, and non-verbal characters
     known_anchors: set[str] = set()
+    non_verbal_ids: set[str] = set()
+    char_aliases: list[tuple[str, str]] = []
     for group in ("characters", "props", "locations"):
         for item in cfg.get("anchors", {}).get(group, []):
-            if item.get("id"):
-                known_anchors.add(item["id"])
+            aid = item.get("id")
+            if aid:
+                known_anchors.add(aid)
+                if group == "characters":
+                    if item.get("nonVerbal") is True:
+                        non_verbal_ids.add(aid.lower())
+                    alias = str(item.get("promptAlias", "")).strip().lower()
+                    if alias and len(alias) >= 6:
+                        char_aliases.append((aid, alias))
 
     # Collect fixed left/right room geography locks from setMaps
     fixed_sides: dict[str, str] = {}
@@ -94,18 +129,48 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         errors.append("Episode has 0 scenes.")
         return errors, warnings
 
+    seen_scene_nums: set[int] = set()
     dialogue_scenes = 0
     for sc in scenes:
-        num = sc.get("scene", "?")
-        text = sc.get("text", "")
+        raw_num = sc.get("scene")
+        try:
+            num = int(raw_num)
+        except (TypeError, ValueError):
+            errors.append(f"Episode [SCHEMA]: invalid scene number '{raw_num}'")
+            continue
+        if num in seen_scene_nums:
+            errors.append(f"Scene {num:02d} [SCHEMA]: duplicate scene number")
+        seen_scene_nums.add(num)
+
+        cam = str(sc.get("camera", "zoom-in")).strip().lower()
+        if cam not in VALID_CAMERAS:
+            warnings.append(f"Scene {num:02d} [SCHEMA]: unknown camera '{cam}' (valid: {', '.join(sorted(VALID_CAMERAS))})")
+
+        text = str(sc.get("text", ""))
+        speech_text = str(sc.get("speechText") or text)
         speaker = str(sc.get("speaker", "narrator")).strip().lower()
         if speaker and speaker != "narrator":
             dialogue_scenes += 1
+            if speaker in non_verbal_ids:
+                errors.append(
+                    f"Scene {num:02d} [SPEAKER]: '{speaker}' is marked nonVerbal in story_config.json but assigned spoken dialogue"
+                )
+            elif active_cast and speaker not in active_cast:
+                errors.append(
+                    f"Scene {num:02d} [SPEAKER]: speaker '{speaker}' is missing from story_config.json audio cast "
+                    f"for engine='{audio_engine}' (available: {', '.join(sorted(active_cast))}) — would silently fall back to narrator"
+                )
+
         prompt = sc.get("prompt", "")
         anchors = sc.get("anchors", None)
 
-        # 1. TTS Pronunciation Checks (ignore valid Orpheus emotion tags like <gasp>, <sigh>, <chuckle>)
-        clean_tts_text = re.sub(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", "", text, flags=re.IGNORECASE)
+        # 1. TTS Pronunciation Checks on actual spoken text (speechText if present, else text)
+        if audio_engine != "orpheus" and EMOTION_TAG_RE.search(speech_text):
+            warnings.append(
+                f"Scene {num:02d} [TTS-TAG]: inline Orpheus emotion tag found while audio.engine='{audio_engine}' "
+                f"(will be stripped automatically by generate_audio.py)"
+            )
+        clean_tts_text = EMOTION_TAG_RE.sub("", speech_text)
         for pat, reason in TTS_BAD_PATTERNS:
             for m in pat.finditer(clean_tts_text):
                 token = m.group(0)
@@ -113,21 +178,22 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                     continue
                 errors.append(f"Scene {num:02d} [TTS]: '{token}' -> {reason}")
 
-        # 1b. Deterministic Anti-Slop & Animatic Pacing Checks
-        text_low = clean_tts_text.lower()
-        for phrase in slop_phrases:
-            if phrase in text_low:
-                warnings.append(
-                    f"Scene {num:02d} [AI-SLOP]: narration contains stock cliché '{phrase}' "
-                    f"(replace with concrete action, sensory detail, or subtext)"
-                )
+        # 1b. Deterministic Anti-Slop & Animatic Pacing Checks (skipped in user_written mode)
+        if not is_user_written:
+            text_low = clean_tts_text.lower()
+            for phrase in slop_phrases:
+                if phrase in text_low:
+                    warnings.append(
+                        f"Scene {num:02d} [AI-SLOP]: narration contains stock cliché '{phrase}' "
+                        f"(replace with concrete action, sensory detail, or subtext)"
+                    )
 
-        word_count = len(re.findall(r"\b\w+(?:'\w+)?\b", clean_tts_text))
-        if word_count > max_words_per_scene:
-            warnings.append(
-                f"Scene {num:02d} [PACING]: {word_count} spoken words on a single still frame "
-                f"(limit {max_words_per_scene}; consider splitting to keep 3-6s animatic visual beats)"
-            )
+            word_count = len(re.findall(r"\b\w+(?:'\w+)?\b", clean_tts_text))
+            if word_count > max_words_per_scene:
+                warnings.append(
+                    f"Scene {num:02d} [PACING]: {word_count} spoken words on a single still frame "
+                    f"(limit {max_words_per_scene}; consider splitting to keep 3-6s animatic visual beats)"
+                )
 
         # 2. Prompt IP-Safety & Style Checks (if prompt is present in episode.json)
         if prompt:
@@ -144,14 +210,15 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                     )
 
             # Check for room geography left/right contradictions against setMaps.fixedSides
+            # Require spatial placement prepositions ("on the left", "at the far left", "left wall/side/edge")
+            # so character actions ("glances left", "leans left") don't trigger false positives.
             for prop_phrase, expected_side in fixed_sides.items():
                 wrong_side = "left" if expected_side == "right" else "right"
-                # Flag patterns like "calendar on the left", "left wall calendar", "left-side calendar"
-                # while ignoring relative prepositions like "to the left of the radio" (which places
-                # *another* object left of the radio, keeping the radio itself on the right).
-                pat_after = re.compile(rf"\b{re.escape(prop_phrase)}\b[^.;,]{{0,28}}\b{wrong_side}\b")
+                pat_after = re.compile(
+                    rf"\b{re.escape(prop_phrase)}\b[^.;,]{{0,24}}\b(?:on|at|to|along|near)\s+(?:the\s+)?(?:far\s+)?{wrong_side}\b(?!\s+of\b)"
+                )
                 pat_before = re.compile(
-                    rf"\b{wrong_side}\b(?!\s+of\b)(?:\s+\w+){{0,3}}\s+{re.escape(prop_phrase)}\b"
+                    rf"\b{wrong_side}(?:\s+(?:side|wall|edge|end|corner))?(?!\s+of\b)(?:\s+\w+){{0,2}}\s+{re.escape(prop_phrase)}\b"
                 )
                 if pat_after.search(p_low) or pat_before.search(p_low):
                     errors.append(
@@ -171,6 +238,19 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                     f"(prefer natural lowercase phrasing)"
                 )
 
+            # Cross-check character promptAliases referenced in prompt against declared anchors
+            if anchors is None:
+                if known_anchors:
+                    warnings.append(f"Scene {num:02d} [ANCHORS]: scene has a prompt but omits 'anchors' list")
+            elif isinstance(anchors, list):
+                anchor_set = set(anchors)
+                for char_id, alias in char_aliases:
+                    if alias in p_low and char_id not in anchor_set:
+                        warnings.append(
+                            f"Scene {num:02d} [ANCHORS]: prompt references '{char_id}' ({alias[:40]}...) "
+                            f"but '{char_id}' is not listed in scene anchors"
+                        )
+
         # 3. Anchor Attachment Validation (if scene declares anchors)
         if anchors is not None:
             if not isinstance(anchors, list) or len(anchors) == 0:
@@ -183,8 +263,8 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                             f"(not defined in story_config.json)"
                         )
 
-    # Episode-level dialogue ratio check (for multi-character casts)
-    if has_multi_cast and len(scenes) >= 8:
+    # Episode-level dialogue ratio check (for multi-character casts, AI/co-written only)
+    if not is_user_written and has_multi_cast and len(scenes) >= 8:
         ratio = dialogue_scenes / len(scenes)
         if ratio < min_dialogue_ratio:
             warnings.append(
@@ -199,10 +279,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Lint episode.json for IP safety, anchors, and TTS hygiene")
     parser.add_argument("project_dir", help="Path to project directory containing story_config.json")
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
+    parser.add_argument(
+        "--authoring-mode",
+        choices=["ai", "co_written", "user_written"],
+        default=None,
+        help="Override story_config.json authoringMode (user_written skips stylistic AI-slop/pacing nags)",
+    )
     args = parser.parse_args()
 
     project_dir = Path(args.project_dir).resolve()
-    errors, warnings = lint_episode(project_dir, args.episode)
+    errors, warnings = lint_episode(project_dir, args.episode, authoring_mode=args.authoring_mode)
     record_gate(
         project_dir,
         args.episode,

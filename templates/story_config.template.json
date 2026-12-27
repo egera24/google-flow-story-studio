@@ -1,6 +1,8 @@
 {
   "projectTitle": "UNTITLED STORY",
   "subtitle": "Season 1",
+  "language": "en",
+  "authoringMode": "ai",
   "flowProjectUrl": "https://flow.google.com/project/<YOUR_PROJECT_ID>",
   "flowSettings": {
     "mode": "image_only",
@@ -13,7 +15,13 @@
   "qualityControl": {
     "criticModel": "Gemini Helium (High)",
     "criticFallbackModel": "Gemini Hydrogen (High)",
-    "writerModelNote": "Cross-model rule: never run Gate 0/1/2/3 critics on the same model as the writer. When writing with Neon, use 'Gemini Helium (High)' (fallback: 'Gemini Hydrogen (High)').",
+    "criticModelPreference": [
+      "Gemini Helium (High)",
+      "Gemini Hydrogen (High)",
+      "Gemini Carbon (High)",
+      "pro"
+    ],
+    "writerModelNote": "Cross-model rule: never run Gate 0/1/2/3 critics on the same model family as the writer. Pick the first model in criticModelPreference whose family differs from the active writer model.",
     "maxScriptRevisionPasses": 2,
     "maxWordsPerScene": 25,
     "minDialogueRatio": 0.40,
@@ -84,6 +92,7 @@
         "localImage": "assets/anchors/hero.jpg",
         "silhouetteLock": "Describe exact immutable body shape, clothing, colors, and distinguishing traits here.",
         "promptAlias": "the main protagonist character",
+        "nonVerbal": false,
         "voiceFingerprint": {
           "cadence": "Describe sentence rhythm and speech quirks (e.g., clipped anxious fragments vs. rambling run-ons).",
           "neverSays": "Describe what this character refuses to say or how they never sound.",
@@ -135,6 +144,14 @@
         "sentence_pause": 0.22,
         "clause_pause": 0.08
       }
+    },
+    "orpheusCast": {
+      "narrator": { "voice": "dan", "temperature": 0.55 },
+      "protagonist": { "voice": "zac", "temperature": 0.65 }
+    },
+    "edgeCast": {
+      "narrator": { "voice": "en-GB-RyanNeural", "rate": "-4%", "pitch": "-2Hz" },
+      "protagonist": { "voice": "en-US-ChristopherNeural", "rate": "+5%", "pitch": "+3Hz" }
     },
     "voice": "en-GB-RyanNeural",
     "rate": "-3%",

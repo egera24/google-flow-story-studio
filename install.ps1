@@ -37,9 +37,10 @@ if (-not $py) {
         Write-Host "Creating isolated Python virtual environment (.venv)..." -ForegroundColor Cyan
         & python -m venv (Join-Path $TargetDir ".venv")
     }
-    Write-Host "Installing/updating kokoro-onnx, soundfile, edge-tts, and moderngl (GPU video) in plugin .venv..." -ForegroundColor Cyan
-    & $venvPy -m pip install --quiet --upgrade kokoro-onnx soundfile edge-tts moderngl
-    Write-Host "[OK] Python .venv + Kokoro-82M (offline) + edge-tts + moderngl GPU ready." -ForegroundColor Green
+    Write-Host "Installing/updating CPU PyTorch + full audio/media/GPU stack in plugin .venv..." -ForegroundColor Cyan
+    & $venvPy -m pip install --quiet --upgrade torch --index-url https://download.pytorch.org/whl/cpu
+    & $venvPy -m pip install --quiet --upgrade pillow faster-whisper kokoro-onnx soundfile edge-tts moderngl snac
+    Write-Host "[OK] Python .venv ready (Pillow, faster-whisper, Kokoro-82M, Orpheus SNAC, edge-tts, moderngl GPU)." -ForegroundColor Green
 }
 
 # Check FFmpeg

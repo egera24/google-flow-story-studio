@@ -15,7 +15,9 @@ Works in **any Google Flow UI language** (English, Hungarian, German, etc.) and 
   - `media-qa-reviewer` + `scripts/qa_media.py` *(Gate 3 — Audio & Exported Video QC)*: Deterministic DSP/speaking-rate/Whisper-WER audio checks + FFmpeg `vidstabdetect` jitter/`blackdetect`/`loudnorm`/`.srt` checks, paired with native multimodal audio & video playback review via `read_file`.
 - **Persistent World-State Ledger (`story_state.json`)**: Tracks episode summaries, character locations/knowledge, prop states, and planted-clue payoffs across an entire season to prevent multi-episode "character amnesia."
 - **Zero-Cost Pre-Flight Linter (`scripts/lint_prompts.py`)**: Catches IP-filter triggers, missing required anchor attachments, room-geography contradictions, TTS pronunciation traps (`Banzaiii`, `Shhh`, `Psst`, ALL-CAPS), stock AI-slop clichés, and still-frame pacing walls *before* generating images or audio.
-- **Zero-Credit YouTube Video Exporter (`scripts/export_video.py`)**: Local FFmpeg renderer with 5s cold-open tease, zero-jitter `scale=5760:-2` Ken Burns motion (no jarring screen-shake), free `edge-tts` narration, gentle auto-ducked ambient music (no harsh procedural SFX), `-14 LUFS` YouTube loudness mastering, YouTube End Screen card, and broadcast `.srt` captions.
+- **Zero-Credit Multi-Engine Narration (`scripts/generate_audio.py`)**: Supports **Kokoro-82M** (default, 100% offline ONNX with per-character voice casting & voice blending), **Orpheus 3B** (100% offline Vulkan GPU + SNAC with inline `<gasp>`/`<sigh>`/`<chuckle>` emotion tags), and **edge-tts** (cloud neural fallback).
+- **Zero-Credit YouTube Video Exporter (`scripts/export_video.py`)**: Local FFmpeg + **OpenGL 3.3 GPU bicubic camera shader (`moderngl`)** with PyTorch/NumPy float32 fallbacks (`0.000 px` jitter, cosine ease-in/out, zero `zoompan` shudder), 5s cold-open tease, gentle auto-ducked ambient music (no harsh procedural SFX), `-14 LUFS` YouTube loudness mastering, YouTube End Screen card, and broadcast `.srt` captions.
+- **Fail-Closed SHA-256 Gate Ledger (`scripts/gate_ledger.py`)**: Content-hashes script/config subtrees, `story_state.json`, anchor plates, scene images, audio, and exports so `export_video.py` blocks automatically if any upstream gate was skipped or an asset changed after QC.
 
 ---
 
@@ -42,7 +44,7 @@ cd google-flow-story-studio
   bash install.sh
   ```
 
-The installer copies the plugin into `~/.gemini/config/plugins/google-flow-story-studio/`, sets up an isolated Python `.venv` with `edge-tts`, and checks that `ffmpeg` is available.
+The installer copies the plugin into `~/.gemini/config/plugins/google-flow-story-studio/`, sets up an isolated Python `.venv` with the full audio/media/GPU stack (`torch` CPU, `pillow`, `faster-whisper`, `kokoro-onnx`, `soundfile`, `edge-tts`, `moderngl`, `snac`), and checks that `ffmpeg` is available.
 
 ---
 
@@ -59,11 +61,11 @@ Say:
 > *"Produce Episode 1"* — **or** paste your own script (`story.md` / `.txt`) and say *"Produce Episode 1 using my exact story text."*
 
 The agent activates **`flow-episode-producer`** and automatically:
-1. Creates `episodes/ep01/episode.json`
-2. Runs `lint_prompts.py` (zero-cost IP + anchor + TTS check)
+1. Creates `episodes/epXX/episode.json`
+2. Runs **Gate 0**: `lint_prompts.py` (schema, speaker-cast, IP, geography, anchor, & TTS checks) + `story-critic` subagent
 3. Generates all images in Google Flow (`Image-only`, `1k`, `×1`, `0 credits`, 2-retry cap, deletes failed cards)
-4. Runs **both QC subagents** (`continuity-inspector` + `story-alignment-reviewer`) and fixes flagged scenes
-5. Generates free narration audio (`generate_audio.py`) and **pauses for your review**.
+4. Runs **Gates 1 & 2**: `qa_media.py --mode images` + parallel `continuity-inspector` & `story-alignment-reviewer`, fixing flagged scenes
+5. Generates free narration audio (`generate_audio.py`), runs **Gate 3A** (`qa_media.py --mode audio` with default-ON `faster-whisper` ASR + `media-qa-reviewer` Mode A on `_qa_preview.mp3`), updates `story_state.json`, and **pauses for your review**.
 
 ### Step 3 — Export to YouTube 1080p MP4 + SRT
 Once you approve the images, say:
