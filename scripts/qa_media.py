@@ -1,34 +1,110 @@
 """
-Google Flow Story Studio — Deterministic Audio & Video Media QA (Gate 3 Pre-Flight)
-Runs fast, zero-AI signal & structural checks on generated TTS audio and rendered MP4/SRT exports:
+Google Flow Story Studio — Deterministic Image, Audio & Video Media QA (Pre-Flight + Gate 3)
+Runs fast, zero-AI signal & structural checks on downloaded scene images, generated TTS audio,
+and rendered MP4/SRT exports, and records SHA-256 content-hash pass/fail stamps in gate_status.json:
+
+  - Image Pre-Check (--mode images):
+      1. Decode integrity, minimum resolution, and 16:9 (or story_config) aspect ratio
+      2. Blank / solid-color / severe black-or-white clipping check
+      3. Exact SHA-256 duplicate download detection across scenes (Blocking Error)
+      4. 64-bit DCT perceptual hash (pHash) near-duplicate warning across scenes
   - Audio QA (--mode audio):
-      1. DSP sanity check per scene: digital silence, peak clipping, and speaking-rate anomalies
-         (<1.4 or >5.8 words/sec — catches truncated lines or autoregressive TTS loops).
-      2. Optional Whisper ASR round-trip WER check (--whisper, if faster-whisper is installed)
-         to catch garbled words, stutter loops, or literally spoken emotion tags.
+      1. DSP sanity check per scene: digital silence, peak clipping, speaking-rate anomalies
+      2. Default-ON local faster-whisper ASR round-trip check (small.en int8 on CPU; --no-whisper
+         to skip): compares against speechText (falling back to text), passes a natural-sentence
+         proper-noun initial_prompt from story_config.json, normalizes contractions & numbers,
+         flags literal spoken emotion tags ([ASR-TAG-SPOKEN]), multi-word n-gram loops ([ASR-LOOP]),
+         length-ratio blowups, and high WER
+      3. Auto-generates episodes/epXX/audio/_qa_preview.mp3 (stitched full episode with 80ms 880Hz
+         scene-boundary chimes + silence) and _qa_preview_map.json so media-qa-reviewer (Mode A)
+         can audit 100% of episode audio in 1 single read_file call
   - Video QA (--mode video):
       1. ffprobe spec check (1920x1080, 30fps, yuv420p, bt709, 48kHz stereo AAC)
-      2. EBU R128 loudnorm check (-14 LUFS target, <= -0.3 dBTP)
+      2. EBU R128 loudnorm check (-14 LUFS target, <= -0.2 dBTP)
       3. blackdetect check (unexpected black dropouts > 1.5s)
-      4. vidstabdetect motion-vector jitter check (flags high-frequency zoompan-style oscillation)
-      5. .srt subtitle integrity check (overlaps, leaked <tags>, >44 char lines)
+      4. vidstabdetect motion-vector jitter check (flags zoompan-style oscillation)
+      5. .srt subtitle integrity check (overlaps, leaked <tags>, >46 char lines)
 
 Usage:
+    python qa_media.py <project_dir> ep01 --mode images
     python qa_media.py <project_dir> ep01 --mode audio
-    python qa_media.py <project_dir> ep01 --mode audio --whisper
+    python qa_media.py <project_dir> ep01 --mode audio --no-whisper
     python qa_media.py <project_dir> ep01 --mode video
-    python qa_media.py <project_dir> ep01 --mode both
+    python qa_media.py <project_dir> ep01 --mode all
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from gate_ledger import record_gate
+
+EMOTION_TAGS = ("gasp", "sigh", "chuckle", "laugh", "groan", "sniffle", "cough", "yawn")
+
+_CONTRACTIONS: dict[str, str] = {
+    "can't": "cannot",
+    "won't": "will not",
+    "shan't": "shall not",
+    "n't": " not",
+    "'re": " are",
+    "'ve": " have",
+    "'ll": " will",
+    "'d": " would",
+    "'m": " am",
+    "it's": "it is",
+    "that's": "that is",
+    "there's": "there is",
+    "here's": "here is",
+    "what's": "what is",
+    "who's": "who is",
+    "he's": "he is",
+    "she's": "she is",
+    "let's": "let us",
+}
+
+_ONES = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+]
+_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+
+
+def _int_to_words(n: int) -> str:
+    if n < 0 or n > 999:
+        return str(n)
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        t, r = divmod(n, 10)
+        return _TENS[t] if r == 0 else f"{_TENS[t]} {_ONES[r]}"
+    h, r = divmod(n, 100)
+    return f"{_ONES[h]} hundred" if r == 0 else f"{_ONES[h]} hundred {_int_to_words(r)}"
+
+
+def _decode_audio_16k_f32(aud_path: Path):
+    """Decodes any audio file to 16kHz mono float32 NumPy array via FFmpeg (bypasses PyAV API churn)."""
+    import numpy as np
+
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-v", "error", "-i", str(aud_path),
+            "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError(f"FFmpeg 16kHz decode failed on {aud_path.name}")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -44,7 +120,14 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
 
 def _normalize_words(text: str) -> list[str]:
     clean = re.sub(r"<[a-zA-Z_]+>", " ", text)
-    clean = re.sub(r"[^a-z0-9'\s]", " ", clean.lower())
+    clean = clean.lower().replace("’", "'").replace("—", " ").replace("–", " ").replace("-", " ")
+    for k, v in _CONTRACTIONS.items():
+        if k.startswith("'"):
+            clean = re.sub(rf"{re.escape(k)}\b", v, clean)
+        else:
+            clean = re.sub(rf"\b{re.escape(k)}\b", v, clean)
+    clean = re.sub(r"\b(\d{1,3})\b", lambda m: _int_to_words(int(m.group(1))), clean)
+    clean = re.sub(r"[^a-z0-9\s]", " ", clean)
     return [w for w in clean.split() if w]
 
 
@@ -62,7 +145,95 @@ def _word_error_rate(ref: list[str], hyp: list[str]) -> float:
     return dp[m] / n
 
 
-def qa_audio(project_dir: Path, ep_id: str, use_whisper: bool = False) -> tuple[list[str], list[str]]:
+def _has_ngram_loop(words: list[str], min_repeats: int = 3) -> str | None:
+    """Detects 1-, 2-, 3-, or 4-word phrases repeated min_repeats+ times consecutively."""
+    total = len(words)
+    for n in (1, 2, 3, 4):
+        if total < n * min_repeats:
+            continue
+        i = 0
+        while i <= total - n * min_repeats:
+            gram = words[i : i + n]
+            reps = 1
+            while i + (reps + 1) * n <= total and words[i + reps * n : i + (reps + 1) * n] == gram:
+                reps += 1
+            if reps >= min_repeats:
+                return " ".join(gram)
+            i += 1
+    return None
+
+
+def _build_proper_noun_prompt(project_dir: Path) -> str | None:
+    """
+    Builds one short natural sentence containing character & location names from story_config.json
+    (under 224 Whisper tokens, avoiding comma-separated lists that can trigger Whisper loops).
+    """
+    cfg_path = project_dir / "story_config.json"
+    if not cfg_path.exists():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+
+    names: list[str] = []
+    anchors = cfg.get("anchors", {})
+    for group in ("characters", "locations", "props"):
+        entries = anchors.get(group, {})
+        if isinstance(entries, dict):
+            for key, val in entries.items():
+                label = val.get("name") if isinstance(val, dict) else None
+                cand = (label or key).replace("_", " ").strip()
+                if cand and cand not in names:
+                    names.append(cand)
+        elif isinstance(entries, list):
+            for val in entries:
+                cand = (val.get("name") or val.get("id", "") if isinstance(val, dict) else str(val)).replace("_", " ").strip()
+                if cand and cand not in names:
+                    names.append(cand)
+
+    title = str(cfg.get("title", "")).strip()
+    selected = names[:12]
+    if not selected and not title:
+        return None
+    if selected and title:
+        return f"In the story {title}, the scene involves " + " and ".join(selected[:4]) + (
+            f", along with {' and '.join(selected[4:])}." if len(selected) > 4 else "."
+        )
+    if selected:
+        return "In this story, the scene involves " + " and ".join(selected) + "."
+    return f"In the story {title}, the narrator speaks clearly."
+
+
+def _compute_phash_64(pil_img) -> int:
+    """Pure NumPy + Pillow 64-bit DCT perceptual hash (32x32 grayscale -> top-left 8x8 low-freq DCT)."""
+    import numpy as np
+
+    gray = pil_img.convert("L").resize((32, 32))
+    arr = np.asarray(gray, dtype=np.float32)
+    # Separable 1D Type-II DCT basis matrix (32x32)
+    n = 32
+    k = np.arange(n, dtype=np.float32)[:, None]
+    i = np.arange(n, dtype=np.float32)[None, :]
+    basis = np.cos(math.pi * (2.0 * i + 1.0) * k / (2.0 * n))
+    dct = basis @ arr @ basis.T
+    low = dct[:8, :8].flatten()
+    # Exclude DC component [0] when computing median threshold
+    med = float(np.median(low[1:]))
+    bits = low > med
+    val = 0
+    for idx, b in enumerate(bits):
+        if b:
+            val |= 1 << idx
+    return val
+
+
+def _hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
+    """Deterministic zero-AI pre-check on downloaded episode images before Gates 1 & 2."""
     ep_path = project_dir / "episodes" / ep_id / "episode.json"
     if not ep_path.exists():
         return [f"Missing {ep_path}"], []
@@ -72,13 +243,213 @@ def qa_audio(project_dir: Path, ep_id: str, use_whisper: bool = False) -> tuple[
     errors: list[str] = []
     warnings: list[str] = []
 
+    expected_aspect = 16.0 / 9.0
+    cfg_path = project_dir / "story_config.json"
+    if cfg_path.exists():
+        try:
+            vid = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("video", {})
+            w_cfg = float(vid.get("width", 1920))
+            h_cfg = float(vid.get("height", 1080))
+            if w_cfg > 0 and h_cfg > 0:
+                expected_aspect = w_cfg / h_cfg
+        except Exception:
+            pass
+
+    try:
+        from PIL import Image
+        import numpy as np
+    except Exception as exc:
+        return [f"[IMG-DEPS]: Pillow and NumPy are required for --mode images ({exc})"], []
+
+    seen_sha: dict[str, int] = {}
+    seen_phash: list[tuple[int, int]] = []
+
+    for sc in scenes:
+        num = int(sc.get("scene", 0))
+        img_rel = sc.get("image", f"episodes/{ep_id}/images/scene_{num:02d}.jpg")
+        img_path = project_dir / img_rel
+        if not img_path.exists():
+            errors.append(f"Scene {num:02d} [IMG-MISSING]: {img_rel}")
+            continue
+
+        raw = img_path.read_bytes()
+        if len(raw) < 2048:
+            errors.append(f"Scene {num:02d} [IMG-CORRUPT]: file too small ({len(raw)} bytes)")
+            continue
+
+        # Exact duplicate check
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in seen_sha:
+            errors.append(
+                f"Scene {num:02d} [IMG-DUP-EXACT]: byte-for-byte duplicate of Scene {seen_sha[digest]:02d} "
+                f"(likely accidental double-download)"
+            )
+        else:
+            seen_sha[digest] = num
+
+        # Decode, aspect ratio, resolution, blank/clipped check
+        try:
+            with Image.open(img_path) as im:
+                im.load()
+                w, h = im.size
+                if w < 1024 or h < 576:
+                    errors.append(f"Scene {num:02d} [IMG-RES]: {w}x{h} is below minimum 1024x576")
+                aspect = w / max(h, 1)
+                if abs(aspect - expected_aspect) / expected_aspect > 0.04:
+                    errors.append(
+                        f"Scene {num:02d} [IMG-ASPECT]: {w}x{h} (aspect {aspect:.2f}, expected ~{expected_aspect:.2f})"
+                    )
+
+                gray_arr = np.asarray(im.convert("L"), dtype=np.float32)
+                var = float(gray_arr.var())
+                if var < 5.0:
+                    errors.append(f"Scene {num:02d} [IMG-BLANK]: near-solid/blank image (variance={var:.2f})")
+                else:
+                    dark_frac = float((gray_arr <= 3).mean())
+                    bright_frac = float((gray_arr >= 252).mean())
+                    if dark_frac > 0.85:
+                        warnings.append(f"Scene {num:02d} [IMG-DARK]: {dark_frac:.0%} pure-black pixels")
+                    elif bright_frac > 0.85:
+                        warnings.append(f"Scene {num:02d} [IMG-BRIGHT]: {bright_frac:.0%} pure-white pixels")
+
+                ph = _compute_phash_64(im)
+                for prev_num, prev_ph in seen_phash:
+                    dist = _hamming(ph, prev_ph)
+                    if dist <= 4 and digest != seen_sha.get(prev_num, ""):
+                        warnings.append(
+                            f"Scene {num:02d} [IMG-DUP-NEAR]: very close visually to Scene {prev_num:02d} "
+                            f"(pHash Hamming={dist}; OK if intentional frame-chained dialogue, otherwise verify)"
+                        )
+                        break
+                seen_phash.append((num, ph))
+        except Exception as exc:
+            errors.append(f"Scene {num:02d} [IMG-CORRUPT]: failed to decode image ({exc})")
+
+    return errors, warnings
+
+
+def _fmt_mmss(sec: float) -> str:
+    m, s = divmod(max(0.0, sec), 60.0)
+    return f"{int(m):02d}:{s:05.2f}"
+
+
+def _build_audio_preview(
+    project_dir: Path,
+    ep_id: str,
+    scene_entries: list[tuple[int, str, Path, float, str]],
+) -> tuple[Path | None, Path | None, str | None]:
+    """
+    Stitches all episode scene clips into episodes/epXX/audio/_qa_preview.mp3 with a
+    350ms silence + 80ms soft 880Hz chime + 150ms silence boundary cue between scenes,
+    plus _qa_preview_map.json so media-qa-reviewer (Mode A) can audit the full episode
+    in a single read_file call without scene-boundary bleed.
+    """
+    if not scene_entries:
+        return None, None, None
+
+    audio_dir = project_dir / "episodes" / ep_id / "audio"
+    preview_mp3 = audio_dir / "_qa_preview.mp3"
+    preview_map = audio_dir / "_qa_preview_map.json"
+    sep_dur = 0.58  # 0.35s silence + 0.08s soft 880Hz chime + 0.15s silence
+
+    with tempfile.TemporaryDirectory(prefix="qa_audio_prev_") as tmp_str:
+        tmp = Path(tmp_str)
+        sep_wav = tmp / "sep.wav"
+        p_sep = _run([
+            "ffmpeg", "-hide_banner", "-y",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.35",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.08",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.15",
+            "-filter_complex", "[1:a]volume=0.08,afade=t=in:d=0.01,afade=t=out:st=0.06:d=0.02[b];[0:a][b][2:a]concat=n=3:v=0:a=1[out]",
+            "-map", "[out]", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(sep_wav),
+        ])
+        if p_sep.returncode != 0:
+            return None, None, f"[PREVIEW-BUILD]: failed to synthesize chime separator ({p_sep.stderr[-200:]})"
+
+        concat_lines: list[str] = []
+        manifest: list[dict] = []
+        cursor = 0.0
+
+        for idx, (num, speaker, aud_path, dur, spoken) in enumerate(scene_entries):
+            norm_wav = tmp / f"sc_{num:02d}.wav"
+            p_norm = _run([
+                "ffmpeg", "-hide_banner", "-y", "-i", str(aud_path),
+                "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(norm_wav),
+            ])
+            if p_norm.returncode != 0:
+                return None, None, f"[PREVIEW-BUILD]: failed normalizing Scene {num:02d}"
+            start_s = cursor
+            end_s = cursor + dur
+            manifest.append({
+                "scene": num,
+                "speaker": speaker,
+                "start_sec": round(start_s, 2),
+                "end_sec": round(end_s, 2),
+                "window": f"{_fmt_mmss(start_s)} -> {_fmt_mmss(end_s)}",
+                "text": spoken,
+            })
+            concat_lines.append(f"file '{norm_wav.as_posix()}'")
+            cursor = end_s
+            if idx < len(scene_entries) - 1:
+                concat_lines.append(f"file '{sep_wav.as_posix()}'")
+                cursor += sep_dur
+
+        list_file = tmp / "concat.txt"
+        list_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+        p_cat = _run([
+            "ffmpeg", "-hide_banner", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(list_file),
+            "-ar", "48000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "192k",
+            str(preview_mp3),
+        ])
+        if p_cat.returncode != 0:
+            return None, None, f"[PREVIEW-BUILD]: concat failed ({p_cat.stderr[-200:]})"
+
+    preview_map.write_text(
+        json.dumps(
+            {
+                "episode": ep_id,
+                "preview_audio": str(preview_mp3.relative_to(project_dir).as_posix()),
+                "total_duration_sec": round(cursor, 2),
+                "separator": "350ms silence + 80ms soft 880Hz chime + 150ms silence",
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    return preview_mp3, preview_map, None
+
+
+def qa_audio(
+    project_dir: Path,
+    ep_id: str,
+    use_whisper: bool = True,
+    whisper_model_name: str = "small.en",
+    build_preview: bool = True,
+) -> tuple[list[str], list[str], Path | None]:
+    ep_path = project_dir / "episodes" / ep_id / "episode.json"
+    if not ep_path.exists():
+        return [f"Missing {ep_path}"], [], None
+
+    ep = json.loads(ep_path.read_text(encoding="utf-8-sig"))
+    scenes = ep.get("scenes", [])
+    errors: list[str] = []
+    warnings: list[str] = []
+    preview_entries: list[tuple[int, str, Path, float, str]] = []
+
     whisper_model = None
+    initial_prompt = None
     if use_whisper:
         try:
             from faster_whisper import WhisperModel  # type: ignore
-            whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
+            whisper_model = WhisperModel(whisper_model_name, device="cpu", compute_type="int8")
+            initial_prompt = _build_proper_noun_prompt(project_dir)
         except Exception as exc:
-            warnings.append(f"[WHISPER] Requested --whisper but faster-whisper unavailable ({exc}); skipping ASR WER.")
+            warnings.append(
+                f"[WHISPER] faster-whisper unavailable ({exc}); install with `pip install faster-whisper` or pass --no-whisper."
+            )
 
     for sc in scenes:
         num = int(sc.get("scene", 0))
@@ -87,6 +458,10 @@ def qa_audio(project_dir: Path, ep_id: str, use_whisper: bool = False) -> tuple[
         if not aud_path.exists():
             errors.append(f"Scene {num:02d} [AUDIO-MISSING]: {aud_rel}")
             continue
+
+        # Use speechText (what generate_audio.py actually speaks), falling back to text
+        raw_spoken = (sc.get("speechText") or sc.get("text", "")).strip()
+        ref_words = _normalize_words(raw_spoken)
 
         # 1. Duration & Speaking Rate
         p_dur = _run([
@@ -97,7 +472,8 @@ def qa_audio(project_dir: Path, ep_id: str, use_whisper: bool = False) -> tuple[
             errors.append(f"Scene {num:02d} [AUDIO-CORRUPT]: ffprobe failed on {aud_rel}")
             continue
         dur = float(p_dur.stdout.strip())
-        ref_words = _normalize_words(sc.get("text", ""))
+        preview_entries.append((num, str(sc.get("speaker", "narrator")), aud_path, dur, raw_spoken))
+
         if dur < 0.35:
             errors.append(f"Scene {num:02d} [AUDIO-EMPTY]: duration {dur:.2f}s is too short")
         elif ref_words:
@@ -120,23 +496,65 @@ def qa_audio(project_dir: Path, ep_id: str, use_whisper: bool = False) -> tuple[
         if m_max and float(m_max.group(1)) >= -0.05:
             warnings.append(f"Scene {num:02d} [AUDIO-CLIP]: max_volume={m_max.group(1)} dB (possible clipping)")
 
-        # 3. Optional Whisper ASR Round-Trip WER
+        # 3. Whisper ASR Round-Trip WER, Literal Emotion-Tag Check, Multi-Word Loop & Length Ratio
         if whisper_model is not None and ref_words:
-            segs, _ = whisper_model.transcribe(str(aud_path), beam_size=1, language="en")
-            hyp_text = " ".join(s.text for s in segs)
+            pcm_16k = _decode_audio_16k_f32(aud_path)
+            segs, _ = whisper_model.transcribe(
+                pcm_16k,
+                beam_size=1,
+                language="en",
+                vad_filter=True,
+                condition_on_previous_text=False,
+                initial_prompt=initial_prompt,
+            )
+            hyp_text = " ".join(s.text for s in segs).strip()
             hyp_words = _normalize_words(hyp_text)
-            wer = _word_error_rate(ref_words, hyp_words)
-            if wer > 0.25:
-                warnings.append(
-                    f"Scene {num:02d} [ASR-WER]: WER={wer:.0%} (ref='{sc.get('text', '')[:60]}' vs asr='{hyp_text[:60]}')"
-                )
-            # Detect stutter loops (same word 3+ times in a row in ASR not present in ref)
-            if re.search(r"\b(\w+)\s+\1\s+\1\b", " ".join(hyp_words)) and not re.search(
-                r"\b(\w+)\s+\1\s+\1\b", " ".join(ref_words)
-            ):
-                errors.append(f"Scene {num:02d} [ASR-STUTTER]: repeated-word TTS loop detected ('{hyp_text[:70]}')")
 
-    return errors, warnings
+            # 3a. Literal spoken emotion-tag check (e.g. <gasp> read aloud as "gasp")
+            used_tags = set(m.lower() for m in re.findall(r"<([a-zA-Z_]+)>", raw_spoken) if m.lower() in EMOTION_TAGS)
+            for tag in used_tags:
+                if hyp_words.count(tag) > ref_words.count(tag):
+                    errors.append(
+                        f"Scene {num:02d} [ASR-TAG-SPOKEN]: emotion tag <{tag}> was spoken literally aloud ('{hyp_text[:70]}')"
+                    )
+
+            # 3b. Multi-word n-gram repetition loop check
+            loop_phrase = _has_ngram_loop(hyp_words, min_repeats=3)
+            if loop_phrase and _has_ngram_loop(ref_words, min_repeats=3) != loop_phrase:
+                errors.append(
+                    f"Scene {num:02d} [ASR-LOOP]: repeated TTS loop '{loop_phrase}' detected ('{hyp_text[:70]}')"
+                )
+
+            # 3c. Length-ratio check (catches runaway hallucination or severe truncation)
+            if len(ref_words) >= 5:
+                ratio = len(hyp_words) / len(ref_words)
+                if ratio > 2.0 or ratio < 0.35:
+                    errors.append(
+                        f"Scene {num:02d} [ASR-LENGTH]: severe word-count mismatch ({len(hyp_words)} vs {len(ref_words)} ref, ratio={ratio:.2f}; asr='{hyp_text[:60]}')"
+                    )
+                elif ratio > 1.50 or ratio < 0.60:
+                    warnings.append(
+                        f"Scene {num:02d} [ASR-LENGTH]: word-count drift ({len(hyp_words)} vs {len(ref_words)} ref, ratio={ratio:.2f}; asr='{hyp_text[:60]}')"
+                    )
+
+            # 3d. Normalized Word Error Rate
+            wer = _word_error_rate(ref_words, hyp_words)
+            if wer > 0.35:
+                errors.append(
+                    f"Scene {num:02d} [ASR-WER-HIGH]: WER={wer:.0%} (ref='{raw_spoken[:60]}' vs asr='{hyp_text[:60]}')"
+                )
+            elif wer > 0.18:
+                warnings.append(
+                    f"Scene {num:02d} [ASR-WER]: WER={wer:.0%} (ref='{raw_spoken[:60]}' vs asr='{hyp_text[:60]}')"
+                )
+
+    preview_mp3 = None
+    if build_preview and preview_entries:
+        preview_mp3, _, prev_err = _build_audio_preview(project_dir, ep_id, preview_entries)
+        if prev_err:
+            warnings.append(prev_err)
+
+    return errors, warnings, preview_mp3
 
 
 def _find_export_mp4(project_dir: Path, ep_id: str) -> Path | None:
@@ -192,10 +610,6 @@ def _check_srt(srt_path: Path) -> tuple[list[str], list[str]]:
 
 
 def _check_motion_jitter(mp4_path: Path) -> tuple[list[str], list[str]]:
-    """
-    Uses FFmpeg vidstabdetect in analysis-only mode to measure high-frequency
-    translation oscillation (d2X/d2Y sign flips) characteristic of zoompan shudder.
-    """
     errors: list[str] = []
     warnings: list[str] = []
     with tempfile.TemporaryDirectory(prefix="qa_vidstab_") as tmp:
@@ -210,7 +624,6 @@ def _check_motion_jitter(mp4_path: Path) -> tuple[list[str], list[str]]:
             warnings.append("[JITTER-CHECK]: vidstabdetect unavailable or failed; skipped motion-jitter check")
             return errors, warnings
 
-        # Parse per-frame global motion vectors (Frame N (List ...): ... (LM x y ...))
         dxs: list[float] = []
         dys: list[float] = []
         pat = re.compile(r"\(LM\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
@@ -228,7 +641,6 @@ def _check_motion_jitter(mp4_path: Path) -> tuple[list[str], list[str]]:
         if len(dxs) < 30:
             return errors, warnings
 
-        # Count high-frequency sign flips on small motions (0.15 < |dx| < 3.5 px), ignoring scene cuts (>10 px)
         osc_frames = 0
         valid_frames = 0
         for i in range(1, len(dxs)):
@@ -262,7 +674,6 @@ def qa_video(project_dir: Path, ep_id: str, check_jitter: bool = True) -> tuple[
     errors: list[str] = []
     warnings: list[str] = []
 
-    # 1. ffprobe stream verification
     p_info = _run([
         "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(mp4_path),
     ])
@@ -288,7 +699,6 @@ def qa_video(project_dir: Path, ep_id: str, check_jitter: bool = True) -> tuple[
         if int(a_stream.get("channels", 0)) != 2:
             warnings.append(f"[AUDIO-CH]: {a_stream.get('channels')} channels (expected 2 stereo)")
 
-    # 2. EBU R128 Loudness Check
     p_loud = _run([
         "ffmpeg", "-hide_banner", "-i", str(mp4_path),
         "-af", "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json", "-f", "null", "-",
@@ -303,7 +713,6 @@ def qa_video(project_dir: Path, ep_id: str, check_jitter: bool = True) -> tuple[
         if tp > -0.2:
             errors.append(f"[TRUE-PEAK]: true peak {tp:.2f} dBTP exceeds -0.2 dBTP clipping ceiling")
 
-    # 3. Black dropout check (>1.5s unexpected black)
     p_blk = _run([
         "ffmpeg", "-hide_banner", "-i", str(mp4_path),
         "-vf", "blackdetect=d=1.5:pix_th=0.05", "-f", "null", "-",
@@ -312,13 +721,11 @@ def qa_video(project_dir: Path, ep_id: str, check_jitter: bool = True) -> tuple[
     for bs, be, bd in blacks:
         warnings.append(f"[BLACK-DROPOUT]: {bd}s black interval ({bs}s -> {be}s)")
 
-    # 4. Motion Jitter Check (vidstabdetect)
     if check_jitter:
         j_err, j_warn = _check_motion_jitter(mp4_path)
         errors.extend(j_err)
         warnings.extend(j_warn)
 
-    # 5. SRT Check
     s_err, s_warn = _check_srt(mp4_path.with_suffix(".srt"))
     errors.extend(s_err)
     warnings.extend(s_warn)
@@ -327,29 +734,49 @@ def qa_video(project_dir: Path, ep_id: str, check_jitter: bool = True) -> tuple[
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Deterministic Audio & Video QA for Google Flow Story Studio")
+    parser = argparse.ArgumentParser(description="Deterministic Image, Audio & Video QA for Google Flow Story Studio")
     parser.add_argument("project_dir", help="Project directory containing story_config.json")
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
-    parser.add_argument("--mode", choices=["audio", "video", "both"], default="both")
-    parser.add_argument("--whisper", action="store_true", help="Run local faster-whisper ASR round-trip WER check on audio")
+    parser.add_argument("--mode", choices=["images", "audio", "video", "both", "all"], default="both")
+    parser.add_argument("--whisper", dest="use_whisper", action="store_true", default=True, help="Enable local faster-whisper ASR check (default: ON)")
+    parser.add_argument("--no-whisper", dest="use_whisper", action="store_false", help="Skip faster-whisper ASR check")
+    parser.add_argument("--whisper-model", default="small.en", help="faster-whisper model size (default: small.en)")
+    parser.add_argument("--no-preview", action="store_true", help="Skip generating concatenated _qa_preview.mp3 for Mode A review")
     parser.add_argument("--no-jitter", action="store_true", help="Skip vidstabdetect motion-jitter scan on video")
     args = parser.parse_args()
 
     project_dir = Path(args.project_dir).resolve()
     all_errors: list[str] = []
     all_warnings: list[str] = []
+    preview_mp3: Path | None = None
 
-    if args.mode in ("audio", "both"):
-        e, w = qa_audio(project_dir, args.episode, use_whisper=args.whisper)
+    if args.mode in ("images", "all"):
+        e, w = qa_images(project_dir, args.episode)
         all_errors.extend(e)
         all_warnings.extend(w)
+        record_gate(project_dir, args.episode, "images_precheck", passed=(len(e) == 0), details=f"{len(e)} errors, {len(w)} warnings")
 
-    if args.mode in ("video", "both"):
+    if args.mode in ("audio", "both", "all"):
+        e, w, preview_mp3 = qa_audio(
+            project_dir,
+            args.episode,
+            use_whisper=args.use_whisper,
+            whisper_model_name=args.whisper_model,
+            build_preview=not args.no_preview,
+        )
+        all_errors.extend(e)
+        all_warnings.extend(w)
+        record_gate(project_dir, args.episode, "audio_qa", passed=(len(e) == 0), details=f"{len(e)} errors, {len(w)} warnings (whisper={args.whisper_model if args.use_whisper else 'off'})")
+
+    if args.mode in ("video", "both", "all"):
         e, w = qa_video(project_dir, args.episode, check_jitter=not args.no_jitter)
         all_errors.extend(e)
         all_warnings.extend(w)
+        record_gate(project_dir, args.episode, "video_qa", passed=(len(e) == 0), details=f"{len(e)} errors, {len(w)} warnings")
 
     print(f"=== Media QA ({args.mode}): {project_dir.name} / {args.episode} ===")
+    if preview_mp3 is not None:
+        print(f"Concatenated Audio Preview (for Gate 3A Mode A): {preview_mp3}")
     if all_errors:
         print(f"\n[ERRORS: {len(all_errors)}] Must fix:")
         for e in all_errors:

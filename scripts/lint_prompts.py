@@ -20,6 +20,8 @@ import re
 import sys
 from pathlib import Path
 
+from gate_ledger import record_gate
+
 TTS_BAD_PATTERNS = [
     (re.compile(r"([A-Za-z])\1{2,}"), "stretched repeated letters (e.g. Banzaiii, Shhh, Mmm)"),
     (re.compile(r"\b[A-Z]{2,}\b"), "ALL-CAPS word (can trigger acronym spelling or weird TTS stress)"),
@@ -201,6 +203,13 @@ def main() -> None:
 
     project_dir = Path(args.project_dir).resolve()
     errors, warnings = lint_episode(project_dir, args.episode)
+    record_gate(
+        project_dir,
+        args.episode,
+        "lint",
+        passed=(len(errors) == 0),
+        details=f"{len(errors)} errors, {len(warnings)} warnings",
+    )
 
     print(f"=== Pre-Flight Lint: {project_dir.name} / {args.episode} ===")
     if errors:

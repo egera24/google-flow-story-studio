@@ -48,24 +48,36 @@ Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scen
 - **2-Retry Cap & Cleanup:** If a card fails with a warning/third-party filter block (`Failed` / `Sikertelen`), immediately delete it via the trash/delete action (`Delete` / `Törlés`). Retry at most **2 times** with wider three-quarter framing and calmer wording. Leave `0` failed cards in the gallery.
 - Copy downloaded images into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
 
-## Step 4 — Mandatory Two-Gate + Physics QC (Parallel)
-Launch BOTH bundled visual QC subagents in parallel on **100% of the episode's images** (passing `Model` from `story_config.json -> qualityControl.criticModel` when configured):
-1. **`continuity-inspector` (Gate 1 — Continuity & Physics):** Reads ALL local anchor images from `story_config.json` first, then checks character silhouettes, prop hardware/counts, set geography, surface-contact gravity (no floating objects), character footing/leverage, and relative scale.
-2. **`story-alignment-reviewer` (Gate 2 — Story & Staging):** Compares every frame side-by-side with its exact `episode.json` narration text as a first-time viewer (no confusing invisible POVs, exact narrated actions/props, mood match).
+## Step 4 — Deterministic Image Pre-Check + Mandatory Two-Gate Visual QC (Parallel)
+1. **Run the zero-cost deterministic image pre-check first:**
+   ```powershell
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/qa_media.py" "<project_dir>" epXX --mode images
+   ```
+   Catches corrupt downloads, wrong aspect ratio/resolution, blank/solid frames, exact SHA-256 duplicate downloads, and `pHash` near-duplicates before spending VLM tokens, and stamps `images_precheck` in `gate_status.json`. Fix any reported errors before proceeding.
+2. **Launch BOTH bundled visual QC subagents in parallel on 100% of the episode's images** (passing `Model` from `story_config.json -> qualityControl.criticModel` when configured):
+   - **`continuity-inspector` (Gate 1 — Continuity & Physics):** Reads ALL local anchor images from `story_config.json` first, then checks character silhouettes, prop hardware/counts, set geography, surface-contact gravity (no floating objects), character footing/leverage, and relative scale.
+   - **`story-alignment-reviewer` (Gate 2 — Story & Staging):** Compares every frame side-by-side with its exact `episode.json` narration text as a first-time viewer (no confusing invisible POVs, exact narrated actions/props, mood match).
+3. Regenerate any Critical/High flagged scenes, re-run `qa_media.py --mode images`, re-verify fixed scenes side-by-side against anchors, save the QC summary in `episodes/epXX/`, and stamp the fail-closed gate ledger:
+   ```powershell
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record visual_qc --pass --details "Gates 1 & 2 PASS"
+   ```
 
-Regenerate any Critical/High flagged scenes, re-verify them side-by-side against their canonical anchor images, and save the QC summary in `episodes/epXX/`.
-
-## Step 5 — Generate Free Narration Audio, Run Audio QA, Update `story_state.json`, & Pause
+## Step 5 — Generate Free Narration Audio, Run Always-On Audio QA (Gate 3A), Update `story_state.json`, & Pause
 1. Run the bundled audio generator (uses the plugin's `.venv` Python):
    ```powershell
    "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/generate_audio.py" "<project_dir>" epXX
    ```
    *(On macOS/Linux use `<plugin_dir>/.venv/bin/python`.)*
-2. **Run Gate 3A — Audio QA:**
+2. **Run Gate 3A — Deterministic Audio QA + Always-On Multimodal Audio Review:**
    ```powershell
    "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/qa_media.py" "<project_dir>" epXX --mode audio
    ```
-   *(Add `--whisper` if `faster-whisper` is installed for ASR round-trip WER checks.)* If any scene is flagged for silence, clipping, abnormal speaking rate, or WER/stutter, regenerate those scenes (`--scenes N,M --force`) and optionally invoke `media-qa-reviewer` (Mode A, using `criticModel` / `criticFallbackModel`) to listen via `read_file` (`AudioOptions`).
+   This runs DSP checks + **default-ON `faster-whisper` (`small.en` `int8`)** ASR verification (literal emotion-tag leaks, multi-word loops, length ratios, normalized WER with proper-noun `initial_prompt`), stamps `audio_qa`, and auto-generates `episodes/epXX/audio/_qa_preview.mp3` + `_qa_preview_map.json`.
+   - Regenerate any scenes with Blocking errors (`--scenes N,M --force`) and re-run `qa_media.py --mode audio`.
+   - **Always invoke `media-qa-reviewer` (Mode A)** using `criticModel` / `criticFallbackModel` to listen to `_qa_preview.mp3` in **1 single `read_file` (`AudioOptions`) call** alongside `_qa_preview_map.json`. Once Mode A returns `PASS`, stamp the ledger:
+     ```powershell
+     "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record audio_review --pass --details "Mode A PASS"
+     ```
 3. **Update `story_state.json`:** Record `epXX`'s 2–3 sentence summary, updated `characterStates` (locations, physical status, new knowledge), `propStates`, and `clueLedger` / `openLoops` transitions so `ep(XX+1)` starts with 100% continuity.
 
 **STOP HERE AND PRESENT RESULTS TO THE USER.** Do **NOT** run `export_video.py` automatically — wait for explicit user acceptance (and their audio mode choice: `gentle_music` or `narration_only`) before starting CPU-heavy video encoding.

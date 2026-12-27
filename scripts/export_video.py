@@ -36,6 +36,8 @@ import threading
 import wave
 from pathlib import Path
 
+from gate_ledger import STAGE_REQUIREMENTS, verify_gates
+
 SAMPLE_RATE = 48000
 
 
@@ -941,6 +943,7 @@ def export_episode(
     audio_mode: str | None = None,
     encoder_pref: str = "auto",
     workers: int = 4,
+    skip_gates: bool = False,
 ) -> None:
     cfg_path = project_dir / "story_config.json"
     ep_json = project_dir / "episodes" / ep_id / "episode.json"
@@ -951,6 +954,15 @@ def export_episode(
     if not ep_json.exists():
         print(f"Error: {ep_json} not found.")
         sys.exit(1)
+
+    if not skip_gates:
+        ok, gate_failures = verify_gates(project_dir, ep_id, STAGE_REQUIREMENTS["export"])
+        if not ok:
+            print(f"[BLOCKED — FAIL-CLOSED GATE CHECK] Cannot export {ep_id} until all upstream QA gates pass for the current file hashes:")
+            for gf in gate_failures:
+                print(f"  - {gf}")
+            print("Re-run the missing/stale gate(s) above, or pass --skip-gates strictly for manual dev testing.")
+            sys.exit(1)
 
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
     ep_data = json.loads(ep_json.read_text(encoding="utf-8-sig"))
@@ -1184,6 +1196,7 @@ def main() -> None:
     parser.add_argument("--encoder", choices=["auto", "amf", "nvenc", "qsv", "videotoolbox", "cpu"], default="auto")
     parser.add_argument("--workers", type=int, default=4, help="Parallel scene rendering workers (default: 4)")
     parser.add_argument("--test-scene", type=int, default=0, help="Render only a single scene N as a quick smooth-motion test clip")
+    parser.add_argument("--skip-gates", action="store_true", help="Bypass fail-closed gate_status.json check (dev testing only)")
     args = parser.parse_args()
     project_dir = Path(args.project_dir).resolve()
     if args.test_scene > 0:
@@ -1204,7 +1217,7 @@ def main() -> None:
         render_image_clip(project_dir / sc["image"], out_test, 5.0, cam, width, height, fps, 3840, final_enc)
         print(f"DONE! Test clip: {out_test}")
         return
-    export_episode(project_dir, args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers)
+    export_episode(project_dir, args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers, args.skip_gates)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ Use this skill **only after the user explicitly approves** exporting an episode 
 - **YouTube End Screen & SEO Captions:** 7.5s blurred atmospheric cliffhanger card (*Next Episode* teaser with clear lower zones for YouTube End Screen elements) + broadcast-wrapped `.srt` file (max 42 chars/line, 2 lines/cue).
 
 ## Export Command
+`export_video.py` automatically verifies the fail-closed SHA-256 ledger (`episodes/epXX/gate_status.json`) for `lint`, `images_precheck`, `visual_qc`, `audio_qa`, and `audio_review` before rendering, and aborts if any upstream asset changed since its last QC pass.
+
 ```powershell
 python "<plugin_dir>/scripts/export_video.py" "<project_dir>" epXX --audio-mode gentle_music
 ```
