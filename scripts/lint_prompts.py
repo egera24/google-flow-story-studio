@@ -59,6 +59,13 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             if item.get("id"):
                 known_anchors.add(item["id"])
 
+    # Collect fixed left/right room geography locks from setMaps
+    fixed_sides: dict[str, str] = {}
+    for set_cfg in cfg.get("setMaps", {}).values():
+        for prop_key, side in set_cfg.get("fixedSides", {}).items():
+            if side in ("left", "right"):
+                fixed_sides[prop_key.lower().replace("_", " ")] = side
+
     scenes = ep.get("scenes", [])
     if not scenes:
         errors.append("Episode has 0 scenes.")
@@ -90,6 +97,18 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                     warnings.append(
                         f"Scene {num:02d} [IP-RISK]: prompt contains '{rw}' "
                         f"(use calmer wording + 3/4 or wider framing to avoid visual IP blocks)"
+                    )
+
+            # Check for room geography left/right contradictions against setMaps.fixedSides
+            for prop_phrase, expected_side in fixed_sides.items():
+                wrong_side = "left" if expected_side == "right" else "right"
+                # Flag patterns like "calendar on the left", "left wall calendar", "left-side calendar"
+                pat_after = re.compile(rf"\b{re.escape(prop_phrase)}\b[^.;,]{{0,28}}\b{wrong_side}\b")
+                pat_before = re.compile(rf"\b{wrong_side}\b(?:\s+\w+){{0,3}}\s+{re.escape(prop_phrase)}\b")
+                if pat_after.search(p_low) or pat_before.search(p_low):
+                    errors.append(
+                        f"Scene {num:02d} [SET-GEOGRAPHY]: '{prop_phrase}' placed on '{wrong_side}', "
+                        f"but setMaps locks it to '{expected_side}'"
                     )
 
             # Check for excessive ALL-CAPS emphasis in prompts (known to spike IP filters)

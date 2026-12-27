@@ -32,16 +32,19 @@ Automatically fill out `<project_dir>/story_config.json` based on the user's pre
 - **`visualStyle.forbiddenKeywords`**: Franchise/studio names that could trip Google Flow's third-party IP filter.
 - **`anchors.characters`**: Every recurring character with a concrete `silhouetteLock` (exact body proportions, clothing, limb/hand anatomy, distinguishing marks) and an IP-safe `promptAlias`.
 - **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock` (exact shape, lid/hardware, empty/full states, surface contact).
-- **`anchors.locations`**: Primary day/night sets with `layoutLock` (strict left-to-right spatial geography so props never teleport).
+- **`anchors.locations` & `setMaps`**: Primary day/night sets with `layoutLock`, strict machine-checkable `leftToRight` and `fixedSides` maps (e.g., `"calendar": "right"` so `lint_prompts.py` catches spatial contradictions), and `colorPalettes` (4–5 HEX codes per mood).
 - **`audio` & `video`**: Choose an appropriate `edge-tts` voice and title/accent colors.
 
 Show the populated `story_config.json` summary to the user and get quick confirmation before opening Google Flow.
 
-## Step 4 — Lock All Canonical Anchors in Google Flow (BEFORE Episode 1!)
+## Step 4 — Lock All Canonical Anchors & Empty Master Set Plates (BEFORE Episode 1!)
 Delegate to the `browser` subagent (`Model: "flash"`), using **language-independent UI actions** (Image-only mode icon, `16:9`, `Nano Banana 3`, `1k`, `×1`, `0 credits`):
-1. Generate 1 clean anchor image for each **Character**, **Key Prop**, and **Location** in `story_config.json`.
-2. Visually inspect every anchor via `read_file` to verify zero unwanted traits (no wrong fingers, no pre-filled duplicate props, clean silhouette).
-3. Register all **Characters** and **Key Props** permanently in Google Flow's **Characters / Assets** picker (`+` menu → Create Character → Add from project) so they can be attached consistently on every episode.
-4. Download every anchor image into `<project_dir>/assets/anchors/` and update `localImage` and `flowName` in `story_config.json`.
+1. **Characters & Key Props:** Generate 1 clean isolated anchor image for each **Character** and **Key Prop** in `story_config.json`. Register them permanently in Google Flow's **Characters / Assets** picker (`+` menu → Create Character → Add from project).
+2. **Multi-Angle Empty Master Set Plates (Zero Characters):** For each primary location, generate **3–4 empty, character-free Master Set Plates** derived from the same master establishing shot (so every background prop — calendars, radios, doors, windows — stays locked in exact position):
+   - **Wide Establishing (Day & Night):** Full room/shelf showing the complete `leftToRight` blueprint.
+   - **Medium Action Plate:** Tighter mid-shot derived from the Wide plate (background props outside the crop stay cleanly off-frame).
+   - **Reverse Angle Plate:** Looking *out* from the main shelf/area toward the opposite wall/window (prevents duplicate shelves appearing behind characters!).
+3. Visually inspect every anchor and Master Set Plate via `read_file` to verify zero unwanted traits or duplicate props.
+4. Save every anchor and Master Set Plate under `<project_dir>/assets/anchors/` and record their paths in `story_config.json` (`anchors` and `setMaps.*.masterPlates`).
 
 Once all anchors are locked and verified, the project is ready for **`flow-episode-producer`**.

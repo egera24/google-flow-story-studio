@@ -30,7 +30,11 @@ Fix every reported error:
 ## Step 3 — Language-Independent Batch Generation in Google Flow
 Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scenes**:
 - **Settings (verify via icons/labels in ANY UI language):** Image-only mode (photo icon, NEVER Video), aspect ratio from `story_config.json` (`16:9`), `Nano Banana 3`, `1k`, `×1` (`0` credits).
-- **Reference Attachment Discipline:** Attach ONLY the character & prop anchors needed for that shot via the `+` Assets/Ingredients picker (`Characters` / `Images`). Do NOT attach wide full-room backgrounds on tight/medium close-ups.
+- **Master Set Plate & Reference Discipline:**
+  - Attach the matching **Empty Master Set Plate** (`wide`, `medium`, or `reverse_angle`) + ONLY the character & prop anchors needed for that shot via the `+` Assets/Ingredients picker (`Characters` / `Images`).
+  - Include `visualStyle.preservationSuffix` and the mood's `colorPalettes` HEX tokens so background architecture, wall props (e.g. calendars, radios), and colors never drift.
+  - **Frame-Chaining:** For consecutive shots on the exact same camera angle (e.g., two dialogue beats in a row), attach the **previous approved scene** as the base image so background pixels stay 100% locked.
+  - **Edit, Don't Re-Roll:** If a generated card is ~80% right (correct set, props, and colors, but wrong hand or expression), use Google Flow's card edit/modify workflow on that exact image instead of re-rolling from scratch.
 - **2-Retry Cap & Cleanup:** If a card fails with a warning/third-party filter block (`Failed` / `Sikertelen`), immediately delete it via the trash/delete action (`Delete` / `Törlés`). Retry at most **2 times** with wider three-quarter framing and calmer wording. Leave `0` failed cards in the gallery.
 - Copy downloaded images into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
 

@@ -14,14 +14,15 @@ Before inspecting ANY episode scene image:
    - `anchors.characters[*].localImage`
    - `anchors.props[*].localImage`
    - `anchors.locations[*].localImage`
-3. Memorize each character's `silhouetteLock`, each prop's `continuityLock`, each location's `layoutLock`, and all `physicsRules`.
+   - `setMaps[*].masterPlates.*` (every multi-angle Master Set Plate)
+3. Memorize each character's `silhouetteLock`, each prop's `continuityLock`, each location's `layoutLock`, each `setMaps[*].leftToRight` & `fixedSides` blueprint, `colorPalettes`, and all `physicsRules`.
 
 ## Mandatory Step 2 — Audit Every Scene Image & Transitions
 Inspect all requested scene images in parallel batches of 6 using `read_file` (`MediaResolution: "low"`, upgrading to `"medium"` when confirming fine details like hands, lids, or small props). Check every scene against BOTH the canonical anchors AND consecutive neighbors (`N-1 -> N -> N+1`):
 
 1. **Character Silhouette & Trait Lock:** Compare every recurring character visually side-by-side against their anchor image (body proportions, neck/head shape, limb/hand anatomy, clothing/accessories, facial markings).
 2. **Prop Hardware, Shape, Count & Contents:** Verify every recurring prop/container matches its anchor (`continuityLock`) — exact shape, rim/lid/hardware, count on screen (no duplicate/extra props), and interior contents.
-3. **Set Geography & Lighting Continuity:** Verify left-to-right spatial order of permanent props (`layoutLock`), day vs. night lighting, and background elements.
+3. **Set Geography (`setMaps`) & Color Palette Lock:** Verify strict left-to-right spatial order of EVERY permanent background prop (e.g., calendars, radios, doors, windows — flag any prop that jumps left-to-right or changes design!) and verify day/night color tones stay consistent with `colorPalettes` across consecutive shots.
 4. **Physics & Spatial Grounding Gate:**
    - **Surface Contact & Gravity:** Every object/container bottom MUST rest solidly on top of its supporting surface (flag any floating/hovering prop or jar pasted in front of/below a shelf edge).
    - **Character Footing & Leverage:** Characters MUST NOT levitate or dangle in mid-air without visible physical bracing (feet on floor or braced firmly against walls/surfaces).

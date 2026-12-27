@@ -12,6 +12,7 @@
   },
   "visualStyle": {
     "promptPrefix": "2D hand-drawn animated TV show still frame, 16:9 widescreen, bold thick black ink outlines, flat cel shading over hand-painted gouache background.",
+    "preservationSuffix": "Keep the exact background architecture, prop positions, wall textures, and color palette identical to the Master Set Plate; change nothing else about the room layout.",
     "forbiddenKeywords": [
       "Cartoon Network",
       "Disney",
@@ -28,6 +29,31 @@
       "shouting",
       "trapped"
     ]
+  },
+  "colorPalettes": {
+    "warm_day": {
+      "hex": ["#F5D9A6", "#8B4E2A", "#5B8A72", "#E6A93B"],
+      "description": "Warm golden daylight, cozy pastel walls, warm yellow accent highlights"
+    },
+    "cold_night": {
+      "hex": ["#1B1530", "#3A2E5C", "#4CA8A0", "#0D0B18"],
+      "description": "Bruised violet shadows, sickly teal moonlight, ink-black darks"
+    }
+  },
+  "setMaps": {
+    "main_set": {
+      "leftToRight": ["left_prop", "center_prop", "right_prop"],
+      "fixedSides": {
+        "left_prop": "left",
+        "right_prop": "right"
+      },
+      "masterPlates": {
+        "wide_day": "assets/anchors/plate_wide_day.jpg",
+        "wide_night": "assets/anchors/plate_wide_night.jpg",
+        "medium_action": "assets/anchors/plate_medium.jpg",
+        "reverse_angle": "assets/anchors/plate_reverse.jpg"
+      }
+    }
   },
   "anchors": {
     "characters": [
