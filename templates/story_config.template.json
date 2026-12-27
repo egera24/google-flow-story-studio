@@ -1,0 +1,82 @@
+{
+  "projectTitle": "UNTITLED STORY",
+  "subtitle": "Season 1",
+  "flowProjectUrl": "https://flow.google.com/project/<YOUR_PROJECT_ID>",
+  "flowSettings": {
+    "mode": "image_only",
+    "aspectRatio": "16:9",
+    "model": "Nano Banana 3",
+    "resolution": "1k",
+    "outputs": 1,
+    "maxRetriesPerScene": 2
+  },
+  "visualStyle": {
+    "promptPrefix": "2D hand-drawn animated TV show still frame, 16:9 widescreen, bold thick black ink outlines, flat cel shading over hand-painted gouache background.",
+    "forbiddenKeywords": [
+      "Cartoon Network",
+      "Disney",
+      "Pixar",
+      "DreamWorks",
+      "Shrek",
+      "model sheet",
+      "dark-fantasy",
+      "fairytale"
+    ],
+    "soloCloseupRiskWords": [
+      "screaming",
+      "panicking",
+      "shouting",
+      "trapped"
+    ]
+  },
+  "anchors": {
+    "characters": [
+      {
+        "id": "protagonist",
+        "flowName": "Hero_v1",
+        "flowCategory": "characters",
+        "localImage": "assets/anchors/hero.jpg",
+        "silhouetteLock": "Describe exact immutable body shape, clothing, colors, and distinguishing traits here.",
+        "promptAlias": "the main protagonist character"
+      }
+    ],
+    "props": [
+      {
+        "id": "key_prop",
+        "flowName": "Key_Prop",
+        "flowCategory": "characters",
+        "localImage": "assets/anchors/key_prop.jpg",
+        "continuityLock": "Describe exact shape, lid/hardware, empty/full state, and surface contact rules here."
+      }
+    ],
+    "locations": [
+      {
+        "id": "main_set_day",
+        "flowName": "Main_Set_Day",
+        "flowCategory": "images",
+        "localImage": "assets/anchors/set_day.jpg",
+        "layoutLock": "Describe exact left-to-right spatial geography and permanent props here."
+      }
+    ]
+  },
+  "physicsRules": [
+    "Every object and container must rest solidly on its supporting surface (never floating over edges or foreground props).",
+    "Characters must have grounded footing or visible physical bracing (never levitating or dangling in mid-air).",
+    "Maintain consistent relative scale between characters, props, and background sets across consecutive frames."
+  ],
+  "audio": {
+    "voice": "en-US-AndrewNeural",
+    "rate": "-3%",
+    "pitch": "-2Hz",
+    "defaultAudioMode": "gentle_music"
+  },
+  "video": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "upscaleWidthBeforeZoompan": 5760,
+    "titleColor": "#5be0c7",
+    "accentColor": "#f4b24c",
+    "endCardPrompt": "SUBSCRIBE FOR THE NEXT EPISODE"
+  }
+}

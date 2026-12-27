@@ -1,0 +1,669 @@
+"""
+Google Flow Story Studio — Portable Zero-Credit YouTube 1080p MP4 + SRT Exporter
+Reads project styling, colors, and audio defaults from <project_dir>/story_config.json.
+
+Features:
+- Portable across Windows, macOS, and Linux (auto-detects system fonts)
+- Optional 5-6s dramatic Cold-Open Tease + 2.2s Title Card
+- Zero-jitter supersampled Ken Burns motion (pre-upscales to 5760px before zoompan)
+- Viewer-friendly motion (no jarring oscillatory screen-shake)
+- Clean audio with zero harsh procedural SFX:
+    --audio-mode gentle_music   (whisper-soft low-passed 1.4 kHz auto-ducked ambient music)
+    --audio-mode narration_only (pure mastered narration)
+- 2-pass EBU R128 loudness mastering to YouTube standard (-14 LUFS, true-peak limited, 48 kHz)
+- BT.709 TV-range yuv420p H.264 High +faststart + 7.5s YouTube End Screen + broadcast .srt
+
+Usage:
+    python export_video.py <project_dir> ep01
+    python export_video.py <project_dir> ep01 --audio-mode narration_only --no-cold-open
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import platform
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+SAMPLE_RATE = 48000
+
+
+def find_font(candidates: list[str]) -> str | None:
+    for c in candidates:
+        p = Path(c)
+        if p.exists():
+            # Escape Windows drive colon for FFmpeg drawtext
+            s = p.as_posix()
+            if len(s) >= 2 and s[1] == ":":
+                s = s[0] + "\\:" + s[2:]
+            return s
+    return None
+
+
+def resolve_fonts() -> tuple[str | None, str | None, str | None]:
+    sys_name = platform.system().lower()
+    if "windows" in sys_name:
+        title = find_font(["C:/Windows/Fonts/impact.ttf", "C:/Windows/Fonts/arialbd.ttf"])
+        sub = find_font(["C:/Windows/Fonts/georgiab.ttf", "C:/Windows/Fonts/segoeuib.ttf"])
+        body = find_font(["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf"])
+    elif "darwin" in sys_name:
+        title = find_font(["/System/Library/Fonts/Supplemental/Impact.ttf", "/System/Library/Fonts/Helvetica.ttc"])
+        sub = find_font(["/System/Library/Fonts/Supplemental/Georgia Bold.ttf", "/System/Library/Fonts/Helvetica.ttc"])
+        body = find_font(["/System/Library/Fonts/Helvetica.ttc"])
+    else:
+        title = find_font(["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"])
+        sub = find_font(["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"])
+        body = title
+    return title, sub, body
+
+
+def run_cmd(cmd: list[str], capture: bool = False) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        print(f"\n[FFMPEG ERROR] Command failed:\n  {' '.join(cmd)}\n")
+        if proc.stderr:
+            print(proc.stderr[-2500:])
+        sys.exit(proc.returncode)
+    return proc
+
+
+def probe_duration(path: Path) -> float:
+    proc = run_cmd(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture=True,
+    )
+    return float(proc.stdout.strip())
+
+
+def escape_drawtext(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("%", "\\%")
+    )
+
+
+def sanitize_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_") or "Episode"
+
+
+# ---------------------------------------------------------------------------
+# Gentle Procedural Stereo Music Bed (48 kHz, 16-bit PCM WAV)
+# ---------------------------------------------------------------------------
+def write_stereo_wav(path: Path, samples_l: list[float], samples_r: list[float]) -> None:
+    n = min(len(samples_l), len(samples_r))
+    buf = bytearray(n * 4)
+    pack_into = struct.pack_into
+    for i in range(n):
+        lv = max(-1.0, min(1.0, samples_l[i]))
+        rv = max(-1.0, min(1.0, samples_r[i]))
+        pack_into("<hh", buf, i * 4, int(lv * 32767.0), int(rv * 32767.0))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(buf)
+
+
+def add_tone(
+    buf_l: list[float],
+    buf_r: list[float],
+    start_s: float,
+    dur_s: float,
+    freq: float,
+    vol: float = 0.14,
+    wave_type: str = "sine",
+    pan: float = 0.0,
+) -> None:
+    start_i = max(0, int(start_s * SAMPLE_RATE))
+    count = int(dur_s * SAMPLE_RATE)
+    end_i = min(len(buf_l), start_i + count)
+    if end_i <= start_i:
+        return
+    gain_l = vol * math.sqrt(0.5 * (1.0 - pan))
+    gain_r = vol * math.sqrt(0.5 * (1.0 + pan))
+    phase = 0.0
+    two_pi = 2.0 * math.pi
+    step = two_pi * freq / SAMPLE_RATE
+    for idx in range(start_i, end_i):
+        p = (idx - start_i) / count
+        phase += step
+        s = math.sin(phase) if wave_type == "sine" else (2.0 / math.pi) * math.asin(math.sin(phase))
+        env = min(1.0, p / 0.06) * math.exp(-3.2 * p)
+        buf_l[idx] += s * env * gain_l
+        buf_r[idx] += s * env * gain_r
+
+
+def synthesize_music_bed(
+    total_dur: float,
+    mood_spans: list[tuple[float, float, str]],
+    speech_spans: list[tuple[float, float]],
+    out_wav: Path,
+) -> None:
+    total_samples = int(math.ceil(total_dur * SAMPLE_RATE)) + SAMPLE_RATE
+    buf_l = [0.0] * total_samples
+    buf_r = [0.0] * total_samples
+
+    warm_chords = [
+        [130.81, 261.63, 329.63, 392.00],
+        [110.00, 220.00, 261.63, 329.63],
+        [174.61, 220.00, 261.63, 329.63],
+        [196.00, 246.94, 293.66, 329.63],
+    ]
+    cold_chords = [
+        [146.83, 220.00, 261.63, 349.23],
+        [116.54, 174.61, 220.00, 293.66],
+        [98.00, 196.00, 233.08, 293.66],
+        [110.00, 164.81, 220.00, 293.66],
+    ]
+
+    for span_start, span_end, mood in mood_spans:
+        chords = warm_chords if mood == "warm" else cold_chords
+        step_dur = 2.4 if mood == "warm" else 3.6
+        note_dur = 2.6 if mood == "warm" else 3.8
+        peak = 0.16 if mood == "warm" else 0.14
+        t = span_start
+        step = 0
+        while t < span_end - 0.15:
+            chord = chords[step % len(chords)]
+            d = min(note_dur, span_end - t + 0.35)
+            for idx, freq in enumerate(chord):
+                add_tone(
+                    buf_l,
+                    buf_r,
+                    t,
+                    d,
+                    freq,
+                    vol=peak / len(chord),
+                    wave_type="sine" if idx == 0 else "triangle",
+                    pan=-0.25 + 0.16 * idx,
+                )
+            t += step_dur
+            step += 1
+
+    block = 240
+    n_blocks = (total_samples + block - 1) // block
+    is_speech = [False] * n_blocks
+    for s0, s1 in speech_spans:
+        b0 = max(0, int((s0 - 0.08) * SAMPLE_RATE) // block)
+        b1 = min(n_blocks, int((s1 + 0.12) * SAMPLE_RATE) // block)
+        for b in range(b0, b1):
+            is_speech[b] = True
+
+    gain = 0.85
+    for b in range(n_blocks):
+        target = 0.28 if is_speech[b] else 0.85
+        alpha = 0.22 if target < gain else 0.03
+        gain += (target - gain) * alpha
+        t_sec = (b * block) / SAMPLE_RATE
+        fade = 1.0
+        if t_sec < 0.35:
+            fade = t_sec / 0.35
+        elif t_sec > total_dur - 2.0:
+            fade = max(0.0, (total_dur - t_sec) / 2.0)
+        g = gain * fade
+        i0 = b * block
+        i1 = min(total_samples, i0 + block)
+        for i in range(i0, i1):
+            buf_l[i] *= g
+            buf_r[i] *= g
+
+    write_stereo_wav(out_wav, buf_l, buf_r)
+
+
+# ---------------------------------------------------------------------------
+# Broadcast SRT Formatting
+# ---------------------------------------------------------------------------
+def format_srt_time(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    hrs, ms = divmod(ms, 3600000)
+    mins, ms = divmod(ms, 60000)
+    secs, ms = divmod(ms, 1000)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> list[str]:
+    words = text.strip().split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= max_line:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return ["\n".join(lines[i : i + max_lines]) for i in range(0, len(lines), max_lines)] or [text.strip()]
+
+
+def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
+    out_lines: list[str] = []
+    idx = 1
+    for start_s, end_s, text in cues:
+        chunks = wrap_caption_chunks(text)
+        total_chars = sum(len(c) for c in chunks) or 1
+        cur_t = start_s
+        span = max(0.2, end_s - start_s)
+        for ci, chunk in enumerate(chunks):
+            nxt_t = end_s if ci == len(chunks) - 1 else cur_t + span * (len(chunk) / total_chars)
+            out_lines.extend([str(idx), f"{format_srt_time(cur_t)} --> {format_srt_time(nxt_t)}", chunk, ""])
+            idx += 1
+            cur_t = nxt_t
+    out_path.write_text("\n".join(out_lines), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Zero-Jitter FFmpeg Video Builders
+# ---------------------------------------------------------------------------
+def build_camera_filter(
+    camera: str,
+    frames: int,
+    width: int,
+    height: int,
+    fps: int,
+    upscale_w: int,
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+) -> str:
+    fmax = max(1, frames - 1)
+    if camera == "zoom-in":
+        z, x, y = f"1.0+0.055*(on/{fmax})", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    elif camera == "zoom-out":
+        z, x, y = f"1.055-0.055*(on/{fmax})", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    elif camera == "pan-right":
+        z, x, y = "1.06", f"(iw-iw/zoom)*(0.20+0.60*(on/{fmax}))", "ih/2-(ih/zoom/2)"
+    elif camera == "pan-left":
+        z, x, y = "1.06", f"(iw-iw/zoom)*(0.80-0.60*(on/{fmax}))", "ih/2-(ih/zoom/2)"
+    elif camera == "shake":
+        z, x, y = f"1.0+0.07*(on/{fmax})", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    else:
+        z, x, y = f"1.0+0.02*(on/{fmax})", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+
+    filters = [
+        f"scale={upscale_w}:-2:flags=lanczos",
+        f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps}",
+        "scale=out_color_matrix=bt709:out_range=tv",
+        "vignette=PI/5",
+    ]
+    if fade_in > 0.01:
+        filters.append(f"fade=t=in:st=0:d={fade_in:.2f}")
+    if fade_out > 0.01:
+        st = max(0.0, (frames / fps) - fade_out)
+        filters.append(f"fade=t=out:st={st:.2f}:d={fade_out:.2f}")
+    filters.append("format=yuv420p")
+    return ",".join(filters)
+
+
+def font_opt(font_path: str | None) -> str:
+    return f"fontfile='{font_path}':" if font_path else ""
+
+
+def render_image_clip(
+    img_path: Path,
+    out_mp4: Path,
+    dur_s: float,
+    camera: str,
+    width: int,
+    height: int,
+    fps: int,
+    upscale_w: int,
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+) -> None:
+    frames = max(1, int(round(dur_s * fps)))
+    vf = build_camera_filter(camera, frames, width, height, fps, upscale_w, fade_in, fade_out)
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-loop", "1", "-i", str(img_path),
+            "-vf", vf, "-frames:v", str(frames),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an", str(out_mp4),
+        ]
+    )
+
+
+def render_title_card(
+    out_mp4: Path,
+    series_title: str,
+    ep_number: int,
+    ep_title: str,
+    width: int,
+    height: int,
+    fps: int,
+    title_color: str,
+    font_title: str | None,
+    font_sub: str | None,
+    dur_s: float = 2.2,
+) -> None:
+    frames = int(round(dur_s * fps))
+    t1 = escape_drawtext(series_title.upper())
+    t2 = escape_drawtext(f"EPISODE {ep_number:02d}  —  {ep_title.upper()}")
+    vf = (
+        f"drawtext={font_opt(font_title)}text='{t1}':"
+        f"fontcolor={title_color}:fontsize=118:borderw=4:bordercolor=black:"
+        f"x=(w-text_w)/2:y=(h-text_h)/2-48,"
+        f"drawtext={font_opt(font_sub)}text='{t2}':"
+        f"fontcolor=#fff3e2:fontsize=40:borderw=2:bordercolor=black:"
+        f"x=(w-text_w)/2:y=(h-text_h)/2+68,"
+        f"fade=t=in:st=0:d=0.25,fade=t=out:st={dur_s - 0.35:.2f}:d=0.35,format=yuv420p"
+    )
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=#090812:s={width}x{height}:r={fps}:d={dur_s}",
+            "-vf", vf, "-frames:v", str(frames),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an", str(out_mp4),
+        ]
+    )
+
+
+def render_end_card(
+    bg_image: Path,
+    out_mp4: Path,
+    next_ep_label: str,
+    end_prompt: str,
+    width: int,
+    height: int,
+    fps: int,
+    title_color: str,
+    accent_color: str,
+    font_title: str | None,
+    font_sub: str | None,
+    font_body: str | None,
+    dur_s: float = 7.5,
+) -> None:
+    frames = int(round(dur_s * fps))
+    t1 = escape_drawtext("TO BE CONTINUED...")
+    t2 = escape_drawtext(next_ep_label)
+    t3 = escape_drawtext(end_prompt)
+    vf = (
+        f"fps={fps},"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv,"
+        f"crop={width}:{height},"
+        f"boxblur=18:2,eq=brightness=-0.28:saturation=0.75,vignette=PI/3.5,"
+        f"drawtext={font_opt(font_title)}text='{t1}':"
+        f"fontcolor={accent_color}:fontsize=88:borderw=4:bordercolor=black:"
+        f"x=(w-text_w)/2:y=150,"
+        f"drawtext={font_opt(font_sub)}text='{t2}':"
+        f"fontcolor=#fff3e2:fontsize=42:borderw=2:bordercolor=black:"
+        f"x=(w-text_w)/2:y=268,"
+        f"drawtext={font_opt(font_body)}text='{t3}':"
+        f"fontcolor={title_color}:fontsize=26:borderw=2:bordercolor=black:"
+        f"x=(w-text_w)/2:y=340,"
+        f"fade=t=in:st=0:d=0.6,fade=t=out:st={dur_s - 0.8:.2f}:d=0.8,format=yuv420p"
+    )
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-loop", "1", "-i", str(bg_image),
+            "-vf", vf, "-frames:v", str(frames),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an", str(out_mp4),
+        ]
+    )
+
+
+def select_cold_open_scenes(scenes: list[dict], ep_data: dict) -> tuple[list[dict], dict]:
+    if "coldOpen" in ep_data:
+        co = ep_data["coldOpen"]
+        by_num = {int(s["scene"]): s for s in scenes}
+        return [by_num[n] for n in co["shotScenes"] if n in by_num], by_num[co["voiceScene"]]
+
+    cold_scenes = [s for s in scenes if s.get("mood") == "cold"]
+    hook_voice = next((s for s in cold_scenes if s.get("speaker") != "narrator"), None)
+    if hook_voice is None:
+        hook_voice = cold_scenes[len(cold_scenes) // 2] if cold_scenes else scenes[0]
+
+    shots = [cold_scenes[0], cold_scenes[min(2, len(cold_scenes) - 1)], hook_voice] if cold_scenes else scenes[:3]
+    return shots, hook_voice
+
+
+def export_episode(
+    project_dir: Path,
+    ep_id: str,
+    enable_cold_open: bool = True,
+    audio_mode: str | None = None,
+) -> None:
+    cfg_path = project_dir / "story_config.json"
+    ep_json = project_dir / "episodes" / ep_id / "episode.json"
+    manifest_path = project_dir / "season_manifest.json"
+    exports_dir = project_dir / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+
+    if not ep_json.exists():
+        print(f"Error: {ep_json} not found.")
+        sys.exit(1)
+
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
+    ep_data = json.loads(ep_json.read_text(encoding="utf-8-sig"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig")) if manifest_path.exists() else {}
+
+    vcfg = cfg.get("video", {})
+    width = int(vcfg.get("width", 1920))
+    height = int(vcfg.get("height", 1080))
+    fps = int(vcfg.get("fps", 30))
+    upscale_w = int(vcfg.get("upscaleWidthBeforeZoompan", 5760))
+    title_color = vcfg.get("titleColor", "#5be0c7")
+    accent_color = vcfg.get("accentColor", "#f4b24c")
+    end_prompt = vcfg.get("endCardPrompt", "SUBSCRIBE FOR THE NEXT EPISODE")
+
+    if audio_mode is None:
+        audio_mode = cfg.get("audio", {}).get("defaultAudioMode", "gentle_music")
+
+    series_title = cfg.get("projectTitle") or manifest.get("seriesTitle", "STORY")
+    ep_num = int(ep_data["number"])
+    ep_title = ep_data["title"]
+    scenes = ep_data["scenes"]
+
+    next_ep_label = "SEASON FINALE — THANK YOU FOR WATCHING"
+    for ep_m in manifest.get("episodes", []):
+        if int(ep_m["number"]) == ep_num + 1:
+            next_ep_label = f"NEXT: EP {ep_num + 1:02d} — {ep_m['title'].upper()}"
+            break
+
+    base_name = f"{sanitize_filename(series_title)}_S01E{ep_num:02d}_{sanitize_filename(ep_title)}"
+    out_mp4 = exports_dir / f"{base_name}.mp4"
+    out_srt = exports_dir / f"{base_name}.srt"
+    font_title, font_sub, font_body = resolve_fonts()
+
+    print(f"=== Exporting {series_title} S01E{ep_num:02d}: {ep_title} ===")
+    print(f"Scenes: {len(scenes)} | Cold Open: {'ON' if enable_cold_open else 'OFF'} | Audio: {audio_mode}")
+
+    with tempfile.TemporaryDirectory(prefix=f"flowstory_{ep_id}_") as tmp_str:
+        tmp = Path(tmp_str)
+        clip_paths: list[Path] = []
+        voice_tracks: list[tuple[float, Path]] = []
+        mood_spans: list[tuple[float, float, str]] = []
+        speech_spans: list[tuple[float, float]] = []
+        srt_cues: list[tuple[float, float, str]] = []
+        cursor = 0.0
+
+        if enable_cold_open:
+            tease_shots, hook_voice_sc = select_cold_open_scenes(scenes, ep_data)
+            hook_audio = project_dir / hook_voice_sc["audio"]
+            hook_dur = probe_duration(hook_audio)
+            tease_total = hook_dur + 0.55
+            shot_dur = tease_total / len(tease_shots)
+
+            print(f"[1/5] Rendering Cold-Open Tease ({tease_total:.2f}s) + Title Card...")
+            voice_tracks.append((0.20, hook_audio))
+            speech_spans.append((0.20, 0.20 + hook_dur))
+            srt_cues.append((0.20, 0.20 + hook_dur, hook_voice_sc["text"]))
+            mood_spans.append((0.0, tease_total, "cold"))
+
+            for idx, sh in enumerate(tease_shots):
+                cpath = tmp / f"clip_cold_{idx:02d}.mp4"
+                render_image_clip(
+                    project_dir / sh["image"], cpath, shot_dur, "zoom-in",
+                    width, height, fps, upscale_w, fade_in=0.25 if idx == 0 else 0.0,
+                )
+                clip_paths.append(cpath)
+            cursor += tease_total
+
+            title_dur = 2.2
+            title_clip = tmp / "clip_title.mp4"
+            render_title_card(
+                title_clip, series_title, ep_num, ep_title, width, height, fps,
+                title_color, font_title, font_sub, dur_s=title_dur,
+            )
+            clip_paths.append(title_clip)
+            mood_spans.append((cursor, cursor + title_dur, "cold"))
+            cursor += title_dur
+
+        print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes...")
+        prev_mood: str | None = None
+        for idx, sc in enumerate(scenes):
+            sc_num = int(sc["scene"])
+            mood = sc.get("mood", "cold")
+            camera = sc.get("camera", "zoom-in")
+            aud_path = project_dir / sc["audio"]
+            aud_dur = probe_duration(aud_path)
+            lead_in = 0.22
+            tail_pad = 0.90 if sc_num == len(scenes) else 0.40
+            scene_dur = lead_in + aud_dur + tail_pad
+
+            fade_in = 0.35 if (idx == 0 or (prev_mood is not None and prev_mood != mood)) else 0.0
+            next_mood = scenes[idx + 1].get("mood", "cold") if idx + 1 < len(scenes) else mood
+            fade_out = 0.30 if (idx == len(scenes) - 1 or next_mood != mood) else 0.0
+
+            cpath = tmp / f"clip_sc_{sc_num:02d}.mp4"
+            render_image_clip(
+                project_dir / sc["image"], cpath, scene_dur, camera,
+                width, height, fps, upscale_w, fade_in=fade_in, fade_out=fade_out,
+            )
+            clip_paths.append(cpath)
+
+            voice_start = cursor + lead_in
+            voice_tracks.append((voice_start, aud_path))
+            speech_spans.append((voice_start, voice_start + aud_dur))
+            srt_cues.append((voice_start, voice_start + aud_dur, sc["text"]))
+            if mood_spans and mood_spans[-1][2] == mood and abs(mood_spans[-1][1] - cursor) < 0.05:
+                mood_spans[-1] = (mood_spans[-1][0], cursor + scene_dur, mood)
+            else:
+                mood_spans.append((cursor, cursor + scene_dur, mood))
+            cursor += scene_dur
+            prev_mood = mood
+            print(f"  Scene {sc_num:02d}/{len(scenes)} ({scene_dur:.1f}s, {camera}, {mood})")
+
+        end_dur = 7.5
+        print(f"[3/5] Rendering YouTube End Screen ({end_dur:.1f}s)...")
+        end_clip = tmp / "clip_end.mp4"
+        render_end_card(
+            project_dir / scenes[-1]["image"], end_clip, next_ep_label, end_prompt,
+            width, height, fps, title_color, accent_color, font_title, font_sub, font_body, dur_s=end_dur,
+        )
+        clip_paths.append(end_clip)
+        mood_spans.append((cursor, cursor + end_dur, "cold"))
+        total_dur = cursor + end_dur
+
+        print("[4/5] Concatenating video & mixing broadcast audio...")
+        concat_txt = tmp / "concat.txt"
+        concat_txt.write_text("\n".join(f"file '{p.as_posix()}'" for p in clip_paths), encoding="utf-8")
+        video_only = tmp / "video_only.mp4"
+        run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)])
+
+        voice_wav = tmp / "voice.wav"
+        voice_cmd = ["ffmpeg", "-y"]
+        filter_parts, mix_labels = [], []
+        for i, (t_start, vpath) in enumerate(voice_tracks):
+            voice_cmd.extend(["-i", str(vpath)])
+            delay_ms = int(round(t_start * 1000))
+            filter_parts.append(
+                f"[{i}:a]aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo,"
+                f"adelay={delay_ms}|{delay_ms}[v{i}]"
+            )
+            mix_labels.append(f"[v{i}]")
+        filter_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(voice_tracks)}:duration=longest:normalize=0,"
+            f"apad=whole_dur={total_dur:.3f}[vout]"
+        )
+        voice_cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-c:a", "pcm_s16le", str(voice_wav)])
+        run_cmd(voice_cmd)
+
+        premix_wav = tmp / "premix.wav"
+        if audio_mode == "narration_only":
+            run_cmd(
+                [
+                    "ffmpeg", "-y", "-i", str(voice_wav),
+                    "-filter_complex", f"[0:a]highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,atrim=0:{total_dur:.3f}[mix]",
+                    "-map", "[mix]", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(premix_wav),
+                ]
+            )
+        else:
+            music_wav = tmp / "music.wav"
+            synthesize_music_bed(total_dur, mood_spans, speech_spans, music_wav)
+            mix_fc = (
+                "[0:a]highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120[vo];"
+                "[1:a]lowpass=f=1400,equalizer=f=2000:t=q:w=1.2:g=-4.5,volume=0.35[mus];"
+                f"[vo][mus]amix=inputs=2:duration=longest:normalize=0,atrim=0:{total_dur:.3f}[mix]"
+            )
+            run_cmd(
+                [
+                    "ffmpeg", "-y", "-i", str(voice_wav), "-i", str(music_wav),
+                    "-filter_complex", mix_fc, "-map", "[mix]", "-ar", str(SAMPLE_RATE),
+                    "-c:a", "pcm_s16le", str(premix_wav),
+                ]
+            )
+
+        print("[5/5] Mastering audio to -14 LUFS & muxing final YouTube MP4...")
+        p1 = run_cmd(
+            ["ffmpeg", "-y", "-i", str(premix_wav), "-af", "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json", "-f", "null", "-"],
+            capture=True,
+        )
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", p1.stderr, re.DOTALL)
+        if m:
+            st = json.loads(m.group(0))
+            loud_filter = (
+                f"loudnorm=I=-14:TP=-1.0:LRA=11:linear=true:"
+                f"measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
+                f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:"
+                f"offset={st['target_offset']}"
+            )
+        else:
+            loud_filter = "loudnorm=I=-14:TP=-1.0:LRA=11"
+
+        run_cmd(
+            [
+                "ffmpeg", "-y", "-i", str(video_only), "-i", str(premix_wav),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
+                "-color_trc", "bt709", "-color_range", "tv",
+                "-preset", "medium", "-crf", "18",
+                "-af", f"{loud_filter},alimiter=limit=0.88:attack=2:release=40:level=disabled",
+                "-ar", str(SAMPLE_RATE), "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", "-t", f"{total_dur:.3f}", str(out_mp4),
+            ]
+        )
+        write_srt(srt_cues, out_srt)
+
+    size_mb = out_mp4.stat().st_size / (1024 * 1024)
+    print(f"\nDONE! YouTube package ready:\n  Video: {out_mp4} ({size_mb:.1f} MB, {total_dur:.1f}s)\n  SRT:   {out_srt}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Export a Google Flow Story Studio episode to YouTube MP4 + SRT")
+    parser.add_argument("project_dir", help="Path to project directory containing story_config.json")
+    parser.add_argument("episode", help="Episode ID, e.g. ep01")
+    parser.add_argument("--no-cold-open", action="store_true", help="Skip the 5-6s cold-open tease")
+    parser.add_argument("--audio-mode", choices=["gentle_music", "narration_only"], default=None)
+    args = parser.parse_args()
+    export_episode(Path(args.project_dir).resolve(), args.episode, not args.no_cold_open, args.audio_mode)
+
+
+if __name__ == "__main__":
+    main()

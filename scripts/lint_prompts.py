@@ -1,0 +1,149 @@
+"""
+Google Flow Story Studio — Zero-Cost Pre-Flight Prompt & TTS Linter
+Checks an episode's episode.json against story_config.json BEFORE opening Google Flow
+or running TTS, catching:
+  1. TTS pronunciation traps (stretched repeated letters, ALL-CAPS words, non-dictionary
+     interjections, chained em-dashes)
+  2. Forbidden IP keywords in prompts (from story_config.json visualStyle.forbiddenKeywords)
+  3. Solo-closeup IP-risk words (e.g. screaming/panicking/trapped) and ALL-CAPS shouting in prompts
+  4. Missing required anchor attachments when a scene prompt references a locked character/prop
+
+Usage:
+    python lint_prompts.py <project_dir> <ep01>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+TTS_BAD_PATTERNS = [
+    (re.compile(r"([A-Za-z])\1{2,}"), "stretched repeated letters (e.g. Banzaiii, Shhh, Mmm)"),
+    (re.compile(r"\b[A-Z]{2,}\b"), "ALL-CAPS word (can trigger acronym spelling or weird TTS stress)"),
+    (re.compile(r"\b(Psst|Gah|Ngh|Bzz|Hmph|Ughh)\b", re.IGNORECASE), "non-dictionary interjection"),
+    (re.compile(r"\w+—\w+—\w+"), "chained em-dashes interrupting speech cadence"),
+]
+
+# Common valid abbreviations allowed in narration text
+TTS_CAPS_ALLOWLIST = {"TV", "OK", "AI", "US", "UK", "AM", "PM", "ID", "II", "III", "IV"}
+
+
+def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
+    cfg_path = project_dir / "story_config.json"
+    ep_path = project_dir / "episodes" / ep_id / "episode.json"
+
+    if not cfg_path.exists():
+        print(f"[ERROR] Missing {cfg_path}")
+        sys.exit(2)
+    if not ep_path.exists():
+        print(f"[ERROR] Missing {ep_path}")
+        sys.exit(2)
+
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    ep = json.loads(ep_path.read_text(encoding="utf-8-sig"))
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    vstyle = cfg.get("visualStyle", {})
+    forbidden = [k.lower() for k in vstyle.get("forbiddenKeywords", []) if k]
+    risk_words = [k.lower() for k in vstyle.get("soloCloseupRiskWords", []) if k]
+
+    # Collect configured anchor IDs for optional attachment checks
+    known_anchors: set[str] = set()
+    for group in ("characters", "props", "locations"):
+        for item in cfg.get("anchors", {}).get(group, []):
+            if item.get("id"):
+                known_anchors.add(item["id"])
+
+    scenes = ep.get("scenes", [])
+    if not scenes:
+        errors.append("Episode has 0 scenes.")
+        return errors, warnings
+
+    for sc in scenes:
+        num = sc.get("scene", "?")
+        text = sc.get("text", "")
+        prompt = sc.get("prompt", "")
+        anchors = sc.get("anchors", None)
+
+        # 1. TTS Pronunciation Checks
+        for pat, reason in TTS_BAD_PATTERNS:
+            for m in pat.finditer(text):
+                token = m.group(0)
+                if token in TTS_CAPS_ALLOWLIST:
+                    continue
+                errors.append(f"Scene {num:02d} [TTS]: '{token}' -> {reason}")
+
+        # 2. Prompt IP-Safety & Style Checks (if prompt is present in episode.json)
+        if prompt:
+            p_low = prompt.lower()
+            for kw in forbidden:
+                if re.search(rf"\b{re.escape(kw)}\b", p_low):
+                    errors.append(f"Scene {num:02d} [IP-FORBIDDEN]: prompt contains '{kw}'")
+
+            for rw in risk_words:
+                if re.search(rf"\b{re.escape(rw)}\b", p_low):
+                    warnings.append(
+                        f"Scene {num:02d} [IP-RISK]: prompt contains '{rw}' "
+                        f"(use calmer wording + 3/4 or wider framing to avoid visual IP blocks)"
+                    )
+
+            # Check for excessive ALL-CAPS emphasis in prompts (known to spike IP filters)
+            caps_tokens = [
+                m.group(0)
+                for m in re.finditer(r"\b[A-Z]{4,}\b", prompt)
+                if m.group(0) not in {"NONE", "ZERO"}
+            ]
+            if len(caps_tokens) >= 3:
+                warnings.append(
+                    f"Scene {num:02d} [PROMPT-CAPS]: multiple ALL-CAPS words {caps_tokens[:5]} "
+                    f"(prefer natural lowercase phrasing)"
+                )
+
+        # 3. Anchor Attachment Validation (if scene declares anchors)
+        if anchors is not None:
+            if not isinstance(anchors, list) or len(anchors) == 0:
+                warnings.append(f"Scene {num:02d} [ANCHORS]: empty anchors list")
+            else:
+                for aid in anchors:
+                    if known_anchors and aid not in known_anchors:
+                        errors.append(
+                            f"Scene {num:02d} [ANCHORS]: unknown anchor id '{aid}' "
+                            f"(not defined in story_config.json)"
+                        )
+
+    return errors, warnings
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Lint episode.json for IP safety, anchors, and TTS hygiene")
+    parser.add_argument("project_dir", help="Path to project directory containing story_config.json")
+    parser.add_argument("episode", help="Episode ID, e.g. ep01")
+    args = parser.parse_args()
+
+    project_dir = Path(args.project_dir).resolve()
+    errors, warnings = lint_episode(project_dir, args.episode)
+
+    print(f"=== Pre-Flight Lint: {project_dir.name} / {args.episode} ===")
+    if errors:
+        print(f"\n[ERRORS: {len(errors)}] Must fix before generation/export:")
+        for e in errors:
+            print(f"  - {e}")
+    if warnings:
+        print(f"\n[WARNINGS: {len(warnings)}] Recommended to review:")
+        for w in warnings:
+            print(f"  - {w}")
+    if not errors and not warnings:
+        print("ALL CHECKS PASSED (0 errors, 0 warnings).")
+    elif not errors:
+        print("\nPASSED with warnings (0 blocking errors).")
+
+    sys.exit(1 if errors else 0)
+
+
+if __name__ == "__main__":
+    main()

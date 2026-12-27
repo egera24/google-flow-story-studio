@@ -1,0 +1,13 @@
+{
+  "name": "google-flow-story-studio",
+  "displayName": "Google Flow Story Studio",
+  "version": "1.0.0",
+  "description": "End-to-end visual storytelling studio for Google Flow: anchor-locked character/prop/set consistency, Two-Gate + Physics QC subagents, zero-cost prompt/TTS linting, and zero-credit YouTube 1080p MP4 + SRT export.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/egera24/google-flow-story-studio",
+  "suggestedPrompts": [
+    "Start a new Google Flow story project with consistent characters and props",
+    "Produce Episode 1 with Two-Gate continuity and story-alignment QC",
+    "Export Episode 1 to a YouTube-ready 1080p MP4 with SRT subtitles"
+  ]
+}

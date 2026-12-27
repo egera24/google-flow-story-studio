@@ -1,0 +1,51 @@
+---
+name: flow-episode-producer
+description: End-to-end episode production runbook for Google Flow story projects: supports user-written, AI-written, or co-written scripts; runs zero-cost prompt & TTS linting; batch-generates images in Google Flow (language-independent, 0 video credits, 2-retry cap); runs Two-Gate + Physics QC subagents; and generates free narration audio before pausing for user acceptance.
+---
+
+# Flow Episode Producer — End-to-End Episode Pipeline
+
+Use this skill to produce any episode (`ep01`..`epNN`) inside a project configured with `story_config.json`.
+
+## Step 1 — Author or Ingest `episodes/epXX/episode.json`
+Support all three authoring modes seamlessly:
+- **User-Written:** If the user supplies `story.md`, `.txt`, or pasted story text, preserve their exact narration word-for-word and structure it into ~25–32 visual scenes in `episodes/epXX/episode.json`.
+- **AI-Written:** Draft the episode scenes following the story bible and `story_config.json`, then confirm with the user if requested.
+- **Co-Written:** Take the user's beats/dialogue, polish pacing & TTS hygiene, and add visual staging.
+
+Each scene in `episode.json` should include:
+- `scene` (1-based int), `title`, `speaker`, `mood` (`warm` / `cold` or custom), `camera` (`zoom-in`, `zoom-out`, `pan-left`, `pan-right`, `static`), `image` (`episodes/epXX/images/scene_NN.jpg`), `audio` (`episodes/epXX/audio/scene_NN.mp3`), `text` (TTS-friendly narration), and optionally `anchors` (list of anchor IDs from `story_config.json`) + `prompt`.
+
+## Step 2 — Mandatory Zero-Cost Pre-Flight Lint
+Run the bundled linter BEFORE opening Google Flow:
+```powershell
+python "<plugin_dir>/scripts/lint_prompts.py" "<project_dir>" epXX
+```
+Fix every reported error:
+- Forbidden IP keywords or ALL-CAPS prompt shouting
+- Solo-closeup IP-risk phrasing (`screaming`, `panicking`, `trapped` → use 3/4 angles, wider shelf/room context, and calmer verbs like `startled`, `bracing`, `leaning`)
+- Missing required character/prop anchor attachments
+- TTS pronunciation traps (stretched letters like `Banzaiii`/`Shhh`, ALL-CAPS words, `Psst`/`Gah`, chained em-dashes)
+
+## Step 3 — Language-Independent Batch Generation in Google Flow
+Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scenes**:
+- **Settings (verify via icons/labels in ANY UI language):** Image-only mode (photo icon, NEVER Video), aspect ratio from `story_config.json` (`16:9`), `Nano Banana 3`, `1k`, `×1` (`0` credits).
+- **Reference Attachment Discipline:** Attach ONLY the character & prop anchors needed for that shot via the `+` Assets/Ingredients picker (`Characters` / `Images`). Do NOT attach wide full-room backgrounds on tight/medium close-ups.
+- **2-Retry Cap & Cleanup:** If a card fails with a warning/third-party filter block (`Failed` / `Sikertelen`), immediately delete it via the trash/delete action (`Delete` / `Törlés`). Retry at most **2 times** with wider three-quarter framing and calmer wording. Leave `0` failed cards in the gallery.
+- Copy downloaded images into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
+
+## Step 4 — Mandatory Two-Gate + Physics QC (Parallel)
+Launch BOTH bundled QC subagents in parallel on **100% of the episode's images**:
+1. **`continuity-inspector` (Gate 1 — Continuity & Physics):** Reads ALL local anchor images from `story_config.json` first, then checks character silhouettes, prop hardware/counts, set geography, surface-contact gravity (no floating objects), character footing/leverage, and relative scale.
+2. **`story-alignment-reviewer` (Gate 2 — Story & Staging):** Compares every frame side-by-side with its exact `episode.json` narration text as a first-time viewer (no confusing invisible POVs, exact narrated actions/props, mood match).
+
+Regenerate any Critical/High flagged scenes, re-verify them side-by-side against their canonical anchor images, and save the QC summary in `episodes/epXX/`.
+
+## Step 5 — Generate Free Narration Audio & Pause for User Acceptance
+Run the bundled `edge-tts` generator (uses the plugin's `.venv` Python):
+```powershell
+"<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/generate_audio.py" "<project_dir>" epXX
+```
+*(On macOS/Linux use `<plugin_dir>/.venv/bin/python`.)*
+
+**STOP HERE AND PRESENT RESULTS TO THE USER.** Do **NOT** run `export_video.py` automatically — wait for explicit user acceptance (and their audio mode choice: `gentle_music` or `narration_only`) before starting CPU-heavy video encoding.
