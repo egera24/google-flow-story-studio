@@ -30,7 +30,8 @@ This creates:
 ## Step 3 — Author Story Bible, Populate `story_config.json`, & Run Gate 0 Bible Audit
 1. **Story Bible (`STORY_BIBLE.md`) & Initial `story_state.json`:** For AI-written or co-written series, draft `STORY_BIBLE.md` containing:
    - Act structure & per-episode beat blueprints (each episode's goal, midpoint turn, and exact cliffhanger handoff into the next episode)
-   - **Clue & Payoff Ledger** (seeded into `story_state.json -> clueLedger` with `plantedIn` and `targetPayoff`)
+   - **Mandatory Finale Plot Twist:** Define a genuine end-of-story plot twist for the final episode (a reveal or reversal that reframes earlier events, motives, or stakes) backed by **at least 2–3 foreshadowed clues** seeded across earlier episodes.
+   - **Clue & Payoff Ledger** (seeded into `story_state.json -> clueLedger` with `plantedIn` and `targetPayoff`, including every clue supporting the finale plot twist)
    - **Initial `characterStates`** (starting location, knowledge, and relationships in `story_state.json`)
 2. **Auto-Populate `story_config.json`:**
    - **`qualityControl`**: Set `criticModel` to **`"Gemini Helium (High)"`** and `criticFallbackModel` to **`"Gemini Hydrogen (High)"`** (strict cross-model rule: never run critics on the same model as the writer — e.g. Neon writes, Helium critiques, Hydrogen is fallback), plus `maxScriptRevisionPasses: 2`, `maxWordsPerScene: 25`, and `bannedSlopPhrases`.
@@ -39,7 +40,7 @@ This creates:
    - **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock`.
    - **`anchors.locations` & `setMaps`**: Primary day/night sets with `layoutLock`, strict `leftToRight` and `fixedSides` maps, and `colorPalettes` (4–5 HEX codes per mood).
    - **`audio` & `video`**: Choose an appropriate voice cast and title/accent colors.
-3. **Gate 0 Story Bible Audit (AI/Co-Written Series):** Invoke the **`story-critic`** subagent (using `Model` from `story_config.json -> qualityControl.criticModel`) in **Mode A (Story Bible Audit)** to check for filler episodes, broken clue payoffs, or weak voice contrast before locking anchors. Fix any Blocking defects, then show the Story Bible + `story_config.json` summary to the user for quick confirmation.
+3. **Gate 0 Story Bible Audit (AI/Co-Written Series):** Invoke the **`story-critic`** subagent (using `Model` from `story_config.json -> qualityControl.criticModel`) in **Mode A (Story Bible Audit)** to check for filler episodes, a mandatory foreshadowed finale plot twist, broken clue payoffs, or weak voice contrast before locking anchors. Fix any Blocking defects, then show the Story Bible + `story_config.json` summary to the user for quick confirmation.
 
 ## Step 4 — Lock All Canonical Anchors & Empty Master Set Plates (BEFORE Episode 1!)
 Delegate to the `browser` subagent (`Model: "flash"`), using **language-independent UI actions** (Image-only mode icon, `16:9`, `Nano Banana 3`, `1k`, `×1`, `0 credits`):

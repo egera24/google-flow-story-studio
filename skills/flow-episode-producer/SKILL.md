@@ -11,7 +11,7 @@ Use this skill to produce any episode (`ep01`..`epNN`) inside a project configur
 Support all three authoring modes seamlessly:
 - **User-Written:** If the user supplies `story.md`, `.txt`, or pasted story text, preserve their exact narration word-for-word and structure it into ~25–32 visual scenes in `episodes/epXX/episode.json`.
 - **AI-Written / Co-Written (3-Pass Write-Backwards Writers' Room):**
-  1. **Pass 1 — State Load & Backwards Beat Sheet:** Read `story_state.json`, the Story Bible, `story_config.json`, and (if `epXX > ep01`) the last 5 scenes of `ep(XX-1)/episode.json`. **Write backwards:** lock the episode's **Climax & Cliffhanger Payoff FIRST**, then the **0–15s Cold-Open Hook**, then connect the 4-beat arc (*Cold Open → Escalation → Midpoint Turn → Climax/Cliffhanger*) + any due clues from `story_state.json -> clueLedger`. Cut filler beats before drafting.
+  1. **Pass 1 — State Load & Backwards Beat Sheet:** Read `story_state.json`, the Story Bible, `story_config.json`, and (if `epXX > ep01`) the last 5 scenes of `ep(XX-1)/episode.json`. **Write backwards:** lock the episode's **Climax & Cliffhanger Payoff FIRST** (or, for the **final episode**, the **foreshadowed Finale Plot Twist** paying off the planted `clueLedger` clues), then the **0–15s Cold-Open Hook**, then connect the 4-beat arc (*Cold Open → Escalation → Midpoint Turn → Climax/Cliffhanger or Finale Twist*) + any due clues from `story_state.json -> clueLedger`. Cut filler beats before drafting.
   2. **Pass 2 — Audio-First Script Draft:** Draft spoken dialogue & narration *before* image prompts, obeying every character's `voiceFingerprint` (`cadence`, `neverSays`, `sampleLines`).
   3. **Pass 3 — Visual Staging (`episode.json`):** Convert each spoken beat into a stageable single-frame scene with `scene`, `title`, `speaker`, `mood`, `camera`, `image`, `audio`, `text`, `anchors`, and `prompt`.
 
@@ -21,7 +21,7 @@ Support all three authoring modes seamlessly:
 - **Dialogue-First Casting:** With multi-character TTS (`orpheus` / `kokoro` cast), aim for **~50–60% lively character dialogue/reactions** and **~40–50% tight narration** — characters arguing, panicking, or scheming beats a narrator summarizing them.
 - **Show, Don't Tell (Zero Redundancy):** Let the artwork show props, poses, and lighting; use narration for **subtext, sensory details (sound/smell), and inner thoughts**.
 - **Hard-Cut Endings & Anti-Slop:** Never end scenes or episodes with a tidy moral/philosophical wrap-up (*"And in that moment, he realized..."*). Hard-cut on an action, sharp dialogue, or unanswered question. Avoid stock LLM clichés (`qualityControl.bannedSlopPhrases`).
-- **Micro-Hooks Every 60–90 Seconds:** Plant a mini-mystery, twist, or escalating obstacle every Act beat, and end every episode on a sharp cliffhanger.
+- **Micro-Hooks Every 60–90 Seconds:** Plant a mini-mystery, twist, or escalating obstacle every Act beat; end every non-final episode on a sharp cliffhanger, and deliver the Story Bible's foreshadowed finale plot twist in the final episode.
 - **Orpheus 3B Inline Emotion Tags (when `audio.engine == "orpheus"`):** Sprinkle natural inline emotion tags into `"speechText"` (or `"text"` — `export_video.py` strips them automatically from `.srt` subtitles): `<gasp>`, `<sigh>`, `<chuckle>`, `<laugh>`, `<groan>`, `<sniffle>`, `<cough>`, `<yawn>` (e.g., `"<gasp> Wait—who turned off the sun?"`). Use sparingly (1 tag per emotional beat, never every line).
 
 ## Step 2 — Mandatory Pre-Flight Lint & Gate 0 `story-critic` (BEFORE Google Flow)

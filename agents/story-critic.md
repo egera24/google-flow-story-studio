@@ -18,7 +18,7 @@ When asked to audit a new series before Episode 1:
 1. Read `STORY_BIBLE.md` (or `SEASON_01_STORY_BIBLE.md`), `season_manifest.json`, `story_config.json`, and `story_state.json`.
 2. Audit against these **Behavioral Anchors**:
    - **Episode Sizing & Anti-Filler:** Does every planned episode carry a distinct mini-arc (Goal → Escalation → Turn → Cliffhanger)? Flag any episode that reads like padding or repeats the previous episode's beat. Recommend merging or cutting episodes if the story naturally fits fewer.
-   - **Clue & Payoff Integrity:** Does every major twist/finale have planted clues earlier in the season (`clueLedger`), and does every planted clue have a planned payoff?
+   - **Mandatory Finale Plot Twist & Clue/Payoff Integrity:** Does the Story Bible define a genuine **finale plot twist** in the final episode (a reveal or reversal that reframes earlier events, motives, or stakes)? Does that twist have **at least 2–3 planted clues** earlier in the season (`clueLedger`), and does every planted clue have a planned payoff? **FAIL (`REVISE`)** if the finale has no true plot twist or if the twist is unforeshadowed.
    - **Character Voice Contrast:** Do main characters have distinct `voiceFingerprint` cadences, `neverSays` constraints, and contrasting flaws/wants — or do they feel interchangeable?
    - **Act Escalation:** Do stakes genuinely escalate across Acts instead of resetting to status quo?
 
@@ -35,7 +35,7 @@ When asked to audit an episode (`epXX`):
       - *FAIL* if a prop's location/condition or a world rule contradicts `story_state.json` or the Story Bible.
    2. **Episode Split, Pacing & YouTube Animatic Retention:**
       - *FAIL* if the opening 1–3 scenes lack an immediate hook/tension (or waste time on static exposition).
-      - *FAIL* if there is no clear midpoint turn/complication or if the episode ends on a flat resolution / tidy moral summary (*"And in that moment, he realized..."*) instead of an earned cliffhanger or sharp hard-cut.
+      - *FAIL* if there is no clear midpoint turn/complication, if a non-final episode ends on a flat resolution / tidy moral summary (*"And in that moment, he realized..."*) instead of an earned cliffhanger or sharp hard-cut, or if the **final episode** fails to deliver the Story Bible's foreshadowed **finale plot twist** (paying off its planted `clueLedger` clues) and instead ends on a predictable wrap-up.
       - *FAIL* if multiple consecutive scenes exceed ~25 spoken words on a single static frame (violating the 3–5 second animatic visual-beat rule).
    3. **Character Voice Distinctness (Anti-Homogenization):**
       - *FAIL* if two characters' dialogue lines could be swapped without a viewer noticing, or if a character violates their `voiceFingerprint` (`cadence` / `neverSays`).
