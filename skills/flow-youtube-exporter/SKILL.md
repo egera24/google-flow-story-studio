@@ -26,8 +26,12 @@ Or pure narration:
 python "<plugin_dir>/scripts/export_video.py" "<project_dir>" epXX --audio-mode narration_only
 ```
 
-## Post-Export Verification
+## Post-Export Verification (Gate 3B — Deterministic + Multimodal Video QA)
 After rendering finishes:
-1. Run `ffprobe` to verify `1920×1080`, `yuv420p`, `bt709`, `30/1` fps, `48000 Hz` stereo AAC, and full duration (including the 7.5s End Screen).
-2. Run FFmpeg `loudnorm` measurement pass to confirm integrated loudness ≈ `-14.0 LUFS` and no clipping.
-3. Spot-check the title card and end-screen card frames with `read_file` and report the clickable `.mp4` and `.srt` paths to the user.
+1. Run deterministic Video & SRT QA:
+   ```powershell
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/qa_media.py" "<project_dir>" epXX --mode video
+   ```
+   Verifies `1920×1080`, `yuv420p`, `bt709`, `30 fps`, `48 kHz` stereo AAC, integrated loudness ≈ `-14.0 LUFS` (`<= -0.2 dBTP`), zero unexpected black dropouts, zero `vidstabdetect` motion shake/jitter, and clean `.srt` captions.
+2. Invoke **`media-qa-reviewer` (Gate 3B — Mode B)** using `qualityControl.criticModel` (`Gemini Helium (High)`, fallback `Gemini Hydrogen (High)`) to watch and listen to the exported `.mp4` via `read_file` (`VideoOptions`: 1 FPS + audio full pass, plus 8 FPS motion spot-check) and confirm A/V sync, mix balance, and smooth motion.
+3. Report the verified clickable `.mp4` and `.srt` paths to the user.

@@ -33,7 +33,7 @@ This creates:
    - **Clue & Payoff Ledger** (seeded into `story_state.json -> clueLedger` with `plantedIn` and `targetPayoff`)
    - **Initial `characterStates`** (starting location, knowledge, and relationships in `story_state.json`)
 2. **Auto-Populate `story_config.json`:**
-   - **`qualityControl`**: Set `criticModel` to a **different model tier/variant** than your active writing session (never leave critics silently inheriting the writer's model if another tier is available), plus `maxScriptRevisionPasses: 2`, `maxWordsPerScene: 25`, and `bannedSlopPhrases`.
+   - **`qualityControl`**: Set `criticModel` to **`"Gemini Helium (High)"`** and `criticFallbackModel` to **`"Gemini Hydrogen (High)"`** (strict cross-model rule: never run critics on the same model as the writer — e.g. Neon writes, Helium critiques, Hydrogen is fallback), plus `maxScriptRevisionPasses: 2`, `maxWordsPerScene: 25`, and `bannedSlopPhrases`.
    - **`visualStyle.promptPrefix`** & **`forbiddenKeywords`**: Pure descriptive style phrase with **zero trademarked studio/franchise names**.
    - **`anchors.characters`**: Every recurring character with `silhouetteLock`, IP-safe `promptAlias`, AND a **`voiceFingerprint`** (`cadence`, `neverSays`, and 1–2 canonical `sampleLines` to prevent homogeneous AI voices).
    - **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock`.

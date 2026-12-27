@@ -31,7 +31,7 @@ Support all three authoring modes seamlessly:
    ```
    Fix every reported error (IP keywords, geography contradictions, anchor IDs, TTS traps) and review `[AI-SLOP]`, `[PACING]`, and `[DIALOGUE-RATIO]` warnings.
 2. **Run Gate 0 — `story-critic` Subagent (for AI-Written / Co-Written scripts):**
-   Invoke `story-critic` in **Mode B (Episode Script Audit)** using **`Model` = `story_config.json -> qualityControl.criticModel`** (explicitly separate from the writer's model when configured).
+   Invoke `story-critic` in **Mode B (Episode Script Audit)** using **`Model` = `story_config.json -> qualityControl.criticModel`** (default **`Gemini Helium (High)`** when writing with Neon; fallback **`Gemini Hydrogen (High)`** from `criticFallbackModel`). Never inherit the writer's model.
    - If verdict is `REVISE`, fix ONLY the flagged Blocking defects while preserving the lines listed under *"What Works (Preserve These!)"*.
    - Cap total script revision loops at `qualityControl.maxScriptRevisionPasses` (default `2`) to avoid over-editing sterilization.
 
@@ -55,12 +55,17 @@ Launch BOTH bundled visual QC subagents in parallel on **100% of the episode's i
 
 Regenerate any Critical/High flagged scenes, re-verify them side-by-side against their canonical anchor images, and save the QC summary in `episodes/epXX/`.
 
-## Step 5 — Generate Free Narration Audio, Update `story_state.json`, & Pause for User Acceptance
+## Step 5 — Generate Free Narration Audio, Run Audio QA, Update `story_state.json`, & Pause
 1. Run the bundled audio generator (uses the plugin's `.venv` Python):
    ```powershell
    "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/generate_audio.py" "<project_dir>" epXX
    ```
    *(On macOS/Linux use `<plugin_dir>/.venv/bin/python`.)*
-2. **Update `story_state.json`:** Record `epXX`'s 2–3 sentence summary, updated `characterStates` (locations, physical status, new knowledge), `propStates`, and `clueLedger` / `openLoops` transitions so `ep(XX+1)` starts with 100% continuity.
+2. **Run Gate 3A — Audio QA:**
+   ```powershell
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/qa_media.py" "<project_dir>" epXX --mode audio
+   ```
+   *(Add `--whisper` if `faster-whisper` is installed for ASR round-trip WER checks.)* If any scene is flagged for silence, clipping, abnormal speaking rate, or WER/stutter, regenerate those scenes (`--scenes N,M --force`) and optionally invoke `media-qa-reviewer` (Mode A, using `criticModel` / `criticFallbackModel`) to listen via `read_file` (`AudioOptions`).
+3. **Update `story_state.json`:** Record `epXX`'s 2–3 sentence summary, updated `characterStates` (locations, physical status, new knowledge), `propStates`, and `clueLedger` / `openLoops` transitions so `ep(XX+1)` starts with 100% continuity.
 
 **STOP HERE AND PRESENT RESULTS TO THE USER.** Do **NOT** run `export_video.py` automatically — wait for explicit user acceptance (and their audio mode choice: `gentle_music` or `narration_only`) before starting CPU-heavy video encoding.

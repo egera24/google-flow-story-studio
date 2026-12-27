@@ -11,8 +11,9 @@
     "maxRetriesPerScene": 2
   },
   "qualityControl": {
-    "criticModel": "pro",
-    "writerModelNote": "Set criticModel to a different model tier/variant than your active writing session (e.g., 'pro', 'flash', 'Gemini Carbon (High)', 'Gemini Neon (High)') so Gate 0/1/2 critics do not silently inherit the writer's model.",
+    "criticModel": "Gemini Helium (High)",
+    "criticFallbackModel": "Gemini Hydrogen (High)",
+    "writerModelNote": "Cross-model rule: never run Gate 0/1/2/3 critics on the same model as the writer. When writing with Neon, use 'Gemini Helium (High)' (fallback: 'Gemini Hydrogen (High)').",
     "maxScriptRevisionPasses": 2,
     "maxWordsPerScene": 25,
     "minDialogueRatio": 0.40,
