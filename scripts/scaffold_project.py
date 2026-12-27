@@ -55,9 +55,25 @@ def scaffold_project(target_dir: Path, title: str, episodes: int, flow_url: str)
         }
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    # story_state.json (persistent world-state, character knowledge, prop states, clue ledger)
+    state_path = target_dir / "story_state.json"
+    if not state_path.exists():
+        state = {
+            "seriesTitle": title,
+            "season": 1,
+            "lastCompletedEpisode": None,
+            "episodeSummaries": [],
+            "characterStates": {},
+            "propStates": {},
+            "clueLedger": [],
+            "openLoops": [],
+        }
+        state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     print(f"Scaffolded Google Flow Story Studio project at: {target_dir}")
     print(f"  Title:    {title}")
     print(f"  Episodes: ep01 .. ep{episodes:02d}")
+    print(f"  Files:    {cfg_path.name}, {manifest_path.name}, {state_path.name}")
     print(f"  Next:     Review/populate {cfg_path.name} and lock canonical anchors in assets/anchors/")
 
 

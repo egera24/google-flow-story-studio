@@ -5,8 +5,9 @@ Reads project styling, colors, and audio defaults from <project_dir>/story_confi
 Features:
 - Portable across Windows, macOS, and Linux (auto-detects system fonts)
 - Optional 5-6s dramatic Cold-Open Tease + 2.2s Title Card
-- Zero-jitter supersampled Ken Burns motion (pre-upscales to 5760px before zoompan)
-- Viewer-friendly motion (no jarring oscillatory screen-shake)
+- True Float32 Sub-Pixel Bicubic Ken Burns motion (PyTorch grid_sample / NumPy fallback
+  piped to FFmpeg — 0.000 px jitter, cosine ease-in/out, zero zoompan integer shudder)
+- Viewer-friendly motion (no jarring oscillatory screen-shake; rock-steady static holds)
 - Clean audio with zero harsh procedural SFX:
     --audio-mode gentle_music   (whisper-soft low-passed 1.4 kHz auto-ducked ambient music)
     --audio-mode narration_only (pure mastered narration)
@@ -421,8 +422,172 @@ def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Zero-Jitter FFmpeg Video Builders
+# True Float32 Sub-Pixel Bicubic Camera Engine (0.000 px Jitter)
 # ---------------------------------------------------------------------------
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
+try:
+    import torch as _torch
+    import torch.nn.functional as _F
+except ImportError:
+    _torch = None
+    _F = None
+
+
+def _camera_params(camera: str, t: float) -> tuple[float, float, float]:
+    """
+    Returns (zoom, cx, cy) in normalized [-1, 1] coordinates with smooth cosine ease-in/out.
+    """
+    e = 0.5 - 0.5 * math.cos(math.pi * max(0.0, min(1.0, t)))
+    if camera == "zoom-in":
+        return 1.0 + 0.055 * e, 0.0, 0.0
+    if camera == "zoom-out":
+        return 1.055 - 0.055 * e, 0.0, 0.0
+    if camera == "pan-right":
+        z = 1.05
+        max_pan = 1.0 - 1.0 / z
+        return z, (-0.65 + 1.30 * e) * max_pan, 0.0
+    if camera == "pan-left":
+        z = 1.05
+        max_pan = 1.0 - 1.0 / z
+        return z, (0.65 - 1.30 * e) * max_pan, 0.0
+    if camera == "shake":
+        # Viewer-friendly dramatic emphasis: smooth faster push-in (no jarring shake)
+        return 1.0 + 0.07 * e, 0.0, 0.0
+    # static: genuinely rock-steady hold
+    return 1.0, 0.0, 0.0
+
+
+def _decode_image_rgb(img_path: Path, width: int, height: int) -> bytes:
+    """Decode any image to an exact width x height RGB24 buffer using Lanczos aspect-fill."""
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-i", str(img_path),
+            "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}",
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0 or len(proc.stdout) != width * height * 3:
+        raise RuntimeError(f"Failed to decode {img_path}: {proc.stderr.decode('utf-8', 'replace')[-500:]}")
+    return proc.stdout
+
+
+def _post_filters(frames: int, fps: int, fade_in: float, fade_out: float) -> str:
+    filters = [
+        "scale=out_color_matrix=bt709:out_range=tv",
+        "vignette=PI/5",
+    ]
+    if fade_in > 0.01:
+        filters.append(f"fade=t=in:st=0:d={fade_in:.2f}")
+    if fade_out > 0.01:
+        st = max(0.0, (frames / fps) - fade_out)
+        filters.append(f"fade=t=out:st={st:.2f}:d={fade_out:.2f}")
+    filters.append("format=yuv420p")
+    return ",".join(filters)
+
+
+def _render_image_clip_subpixel(
+    img_path: Path,
+    out_mp4: Path,
+    frames: int,
+    camera: str,
+    width: int,
+    height: int,
+    fps: int,
+    enc_args: list[str],
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+) -> None:
+    """
+    Renders a single scene clip with exact float32 sub-pixel bicubic sampling (PyTorch)
+    or float32 bilinear sampling (NumPy fallback), piped directly into FFmpeg.
+    Eliminates FFmpeg zoompan integer-truncation jitter completely (0.000 px wobble).
+    """
+    vf = _post_filters(frames, fps, fade_in, fade_out)
+
+    # Truly rock-steady static hold: bypass resampling entirely
+    if camera == "static" or frames <= 1:
+        static_vf = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height},{vf}"
+        )
+        run_cmd(
+            [
+                "ffmpeg", "-y", "-loop", "1", "-framerate", str(fps), "-i", str(img_path),
+                "-vf", static_vf, "-frames:v", str(frames),
+                *enc_args, "-an", str(out_mp4),
+            ]
+        )
+        return
+
+    raw_rgb = _decode_image_rgb(img_path, width, height)
+    arr = _np.frombuffer(raw_rgb, dtype=_np.uint8).reshape((height, width, 3))
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps),
+        "-i", "pipe:0",
+        "-vf", vf,
+        "-frames:v", str(frames),
+        *enc_args, "-an", str(out_mp4),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    fmax = max(1, frames - 1)
+
+    try:
+        if _torch is not None and _F is not None:
+            # Exact float32 bicubic sub-pixel sampling (align_corners=False -> pixel-center exact)
+            src = _torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0).to(_torch.float32)
+            xs_base = _torch.linspace(-1.0 + 1.0 / width, 1.0 - 1.0 / width, width, dtype=_torch.float32)
+            ys_base = _torch.linspace(-1.0 + 1.0 / height, 1.0 - 1.0 / height, height, dtype=_torch.float32)
+            grid = _torch.empty((1, height, width, 2), dtype=_torch.float32)
+
+            with _torch.no_grad():
+                for i in range(frames):
+                    z, cx, cy = _camera_params(camera, i / fmax)
+                    gx = xs_base / z + cx
+                    gy = ys_base / z + cy
+                    grid[0, :, :, 0] = gx.unsqueeze(0)
+                    grid[0, :, :, 1] = gy.unsqueeze(1)
+                    out = _F.grid_sample(src, grid, mode="bicubic", padding_mode="border", align_corners=False)
+                    frame_u8 = out[0].clamp_(0.0, 255.0).round_().to(_torch.uint8).permute(1, 2, 0).contiguous().numpy()
+                    proc.stdin.write(frame_u8.tobytes())
+        else:
+            # Pure-NumPy float32 bilinear sub-pixel fallback (still 0.000 px jitter)
+            src_f = arr.astype(_np.float32)
+            xs_base = _np.linspace(-1.0 + 1.0 / width, 1.0 - 1.0 / width, width, dtype=_np.float32)
+            ys_base = _np.linspace(-1.0 + 1.0 / height, 1.0 - 1.0 / height, height, dtype=_np.float32)
+            for i in range(frames):
+                z, cx, cy = _camera_params(camera, i / fmax)
+                px = _np.clip(((xs_base / z + cx) + 1.0) * 0.5 * width - 0.5, 0.0, width - 1.0001)
+                py = _np.clip(((ys_base / z + cy) + 1.0) * 0.5 * height - 0.5, 0.0, height - 1.0001)
+                x0 = px.astype(_np.int32)
+                y0 = py.astype(_np.int32)
+                x1 = _np.minimum(x0 + 1, width - 1)
+                y1 = _np.minimum(y0 + 1, height - 1)
+                wx = (px - x0)[None, :, None]
+                wy = (py - y0)[:, None, None]
+                top = src_f[y0[:, None], x0[None, :]] * (1.0 - wx) + src_f[y0[:, None], x1[None, :]] * wx
+                bot = src_f[y1[:, None], x0[None, :]] * (1.0 - wx) + src_f[y1[:, None], x1[None, :]] * wx
+                out = _np.clip(_np.rint(top * (1.0 - wy) + bot * wy), 0, 255).astype(_np.uint8)
+                proc.stdin.write(out.tobytes())
+    finally:
+        proc.stdin.close()
+
+    stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    ret = proc.wait()
+    if ret != 0:
+        print(f"\n[FFMPEG ERROR] Sub-pixel clip render failed for {img_path}:\n{stderr[-2500:]}")
+        sys.exit(ret)
+
+
 def build_camera_filter(
     camera: str,
     frames: int,
@@ -433,6 +598,7 @@ def build_camera_filter(
     fade_in: float = 0.0,
     fade_out: float = 0.0,
 ) -> str:
+    """Fallback zoompan filter used only if neither PyTorch nor NumPy is installed."""
     fmax = max(1, frames - 1)
     if camera == "zoom-in":
         z, x, y = f"1.0+0.055*(on/{fmax})", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
@@ -450,15 +616,8 @@ def build_camera_filter(
     filters = [
         f"scale={upscale_w}:-2:flags=lanczos",
         f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps}",
-        "scale=out_color_matrix=bt709:out_range=tv",
-        "vignette=PI/5",
+        _post_filters(frames, fps, fade_in, fade_out),
     ]
-    if fade_in > 0.01:
-        filters.append(f"fade=t=in:st=0:d={fade_in:.2f}")
-    if fade_out > 0.01:
-        st = max(0.0, (frames / fps) - fade_out)
-        filters.append(f"fade=t=out:st={st:.2f}:d={fade_out:.2f}")
-    filters.append("format=yuv420p")
     return ",".join(filters)
 
 
@@ -480,6 +639,11 @@ def render_image_clip(
     fade_out: float = 0.0,
 ) -> None:
     frames = max(1, int(round(dur_s * fps)))
+    if _np is not None:
+        _render_image_clip_subpixel(
+            img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out
+        )
+        return
     vf = build_camera_filter(camera, frames, width, height, fps, upscale_w, fade_in, fade_out)
     run_cmd(
         [
@@ -714,6 +878,8 @@ def export_episode(
             prev_mood = mood
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
+            if _torch is not None:
+                _torch.set_num_threads(max(1, (os.cpu_count() or 4) // max(1, workers)))
             futs = {
                 pool.submit(
                     render_image_clip, img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo
@@ -828,8 +994,28 @@ def main() -> None:
     parser.add_argument("--audio-mode", choices=["gentle_music", "narration_only"], default=None)
     parser.add_argument("--encoder", choices=["auto", "amf", "nvenc", "qsv", "videotoolbox", "cpu"], default="auto")
     parser.add_argument("--workers", type=int, default=4, help="Parallel scene rendering workers (default: 4)")
+    parser.add_argument("--test-scene", type=int, default=0, help="Render only a single scene N as a quick smooth-motion test clip")
     args = parser.parse_args()
-    export_episode(Path(args.project_dir).resolve(), args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers)
+    project_dir = Path(args.project_dir).resolve()
+    if args.test_scene > 0:
+        cfg = json.loads((project_dir / "story_config.json").read_text(encoding="utf-8-sig"))
+        ep = json.loads((project_dir / "episodes" / args.episode / "episode.json").read_text(encoding="utf-8-sig"))
+        vid = cfg.get("video", {})
+        width, height, fps = int(vid.get("width", 1920)), int(vid.get("height", 1080)), int(vid.get("fps", 30))
+        sc = next((s for s in ep["scenes"] if int(s["scene"]) == args.test_scene), None)
+        if sc is None:
+            print(f"[ERROR] Scene {args.test_scene} not found in {args.episode}")
+            sys.exit(2)
+        enc_label, _, final_enc = detect_video_encoder(args.encoder)
+        out_test = project_dir / "exports" / f"TEST_{args.episode}_scene_{args.test_scene:02d}_subpixel.mp4"
+        out_test.parent.mkdir(parents=True, exist_ok=True)
+        cam = sc.get("camera", "zoom-in")
+        engine = "PyTorch float32 bicubic" if _torch is not None else ("NumPy float32 bilinear" if _np is not None else "FFmpeg zoompan fallback")
+        print(f"Rendering 5.0s test clip ({engine} -> {enc_label}, camera={cam})...")
+        render_image_clip(project_dir / sc["image"], out_test, 5.0, cam, width, height, fps, 3840, final_enc)
+        print(f"DONE! Test clip: {out_test}")
+        return
+    export_episode(project_dir, args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers)
 
 
 if __name__ == "__main__":

@@ -12,11 +12,13 @@ These rules apply **ONLY** when working inside a project containing `story_confi
 - Before opening Google Flow for any episode, run `lint_prompts.py` against `story_config.json` + `episode.json` to catch forbidden IP keywords, solo-closeup IP-risk phrasing, **room-geography left/right contradictions**, missing anchor attachments, and TTS pronunciation traps.
 - **2-Retry Cap:** If a Google Flow card fails (`Failed` / `Sikertelen` third-party IP filter), delete the failed card immediately and retry at most **2 times** using wider framing, a three-quarter angle, and calmer action phrasing. Never leave failed cards in the gallery.
 
-## 3. Mandatory Two-Gate + Physics Visual QC
-- After **every** generation or regeneration batch, run BOTH bundled QC subagents before finalizing an episode:
+## 3. Mandatory Three-Gate QC (Gate 0 Script + Gate 1 Continuity/Physics + Gate 2 Story Alignment)
+- **Cross-Model Routing:** Always invoke QC subagents using the `Model` configured in `story_config.json -> qualityControl.criticModel` (a different model tier/variant than the active writer when available, never silently inheriting the writer's model).
+- **Gate 0 — `story-critic` (Pre-Production, BEFORE Google Flow):** Run on Story Bibles during init and on every AI-written/co-written `episode.json` after `lint_prompts.py` and **before** generating any images. Audits continuity/epistemic state against `story_state.json`, episode splits/pacing (3–5s animatic beat rule), character `voiceFingerprint` distinctness, and anti-slop (max 2 revision passes). Update `story_state.json` after each episode completes.
+- **Gates 1 & 2 — Visual QC (After EVERY generation or regeneration batch):** Run BOTH bundled visual QC subagents in parallel before finalizing an episode:
   1. **`continuity-inspector` (Gate 1 — Reference-Anchored Continuity & Physics):** Must read ALL local anchor images from `story_config.json` first, then check character silhouettes, prop hardware/counts, set geography, **surface-contact gravity** (no floating containers/props), **character footing/leverage** (no levitating/dangling limbs), and **relative scale**.
   2. **`story-alignment-reviewer` (Gate 2 — Story & Staging Alignment):** Checks every frame side-by-side against its exact narration text as a first-time viewer (no confusing invisible POVs, exact narrated actions/props, mood match).
 
 ## 4. User-Gated CPU Export & Gentle YouTube Audio
 - **NEVER** run `export_video.py` automatically — wait for explicit user acceptance first because 1080p supersampled video encoding is CPU-intensive.
-- Use zero-jitter supersampled Ken Burns motion (`scale=5760:-2` before `zoompan`), no jarring oscillatory screen-shake, and **no harsh procedural SFX** (`gentle_music` or `narration_only`, mastered to YouTube's `-14 LUFS` standard).
+- Use true float32 sub-pixel bicubic Ken Burns motion (cosine ease-in/out, rock-steady `static` holds, zero `zoompan` integer shudder), no jarring oscillatory screen-shake, and **no harsh procedural SFX** (`gentle_music` or `narration_only`, mastered to YouTube's `-14 LUFS` standard).

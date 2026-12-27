@@ -7,10 +7,10 @@ description: Initialize a new Google Flow visual story project from scratch: sca
 
 Use this skill whenever the user wants to start a brand-new Google Flow visual story project (or migrate an existing story folder into `google-flow-story-studio`).
 
-## Step 1 — Gather Minimal Creative Brief
+## Step 1 — Gather Minimal Creative Brief & Size the Series (Story-First)
 If the user hasn't already provided them, ask concisely for:
 1. **Series / Project Title** and short premise (or their own story notes/outline).
-2. **Visual Style** (e.g., early-2000s 2D TV animation, 1990s anime, watercolor storybook, graphic novel) and **Episode count**.
+2. **Visual Style** (e.g., early-2000s 2D TV animation, 1990s anime, watercolor storybook, graphic novel) and target scope (if the user doesn't specify an episode count, recommend the **minimum episode count** that serves the premise without filler: e.g., 6–10 episodes for a tight mystery, 12–18 for a multi-location arc, 20–30 only when distinct episodic arcs + world zones justify it).
 3. **Google Flow Project URL** (user creates an empty project at `https://flow.google.com` and pastes the URL).
 4. **Authoring Preference:** AI-written scripts, user-written scripts (user provides exact text), or co-written.
 
@@ -22,20 +22,24 @@ python "<plugin_dir>/scripts/scaffold_project.py" "<project_dir>" --title "<Seri
 This creates:
 - `story_config.json`
 - `season_manifest.json`
+- `story_state.json` (persistent world-state, character knowledge, prop states, and clue ledger)
 - `assets/anchors/`
 - `episodes/ep01/` .. `episodes/epNN/` (`images/`, `audio/`)
 - `exports/`
 
-## Step 3 — Auto-Populate `story_config.json` for User Review
-Automatically fill out `<project_dir>/story_config.json` based on the user's premise and style:
-- **`visualStyle.promptPrefix`**: Pure descriptive style phrase with **zero trademarked studio/franchise names**.
-- **`visualStyle.forbiddenKeywords`**: Franchise/studio names that could trip Google Flow's third-party IP filter.
-- **`anchors.characters`**: Every recurring character with a concrete `silhouetteLock` (exact body proportions, clothing, limb/hand anatomy, distinguishing marks) and an IP-safe `promptAlias`.
-- **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock` (exact shape, lid/hardware, empty/full states, surface contact).
-- **`anchors.locations` & `setMaps`**: Primary day/night sets with `layoutLock`, strict machine-checkable `leftToRight` and `fixedSides` maps (e.g., `"calendar": "right"` so `lint_prompts.py` catches spatial contradictions), and `colorPalettes` (4–5 HEX codes per mood).
-- **`audio` & `video`**: Choose an appropriate `edge-tts` voice and title/accent colors.
-
-Show the populated `story_config.json` summary to the user and get quick confirmation before opening Google Flow.
+## Step 3 — Author Story Bible, Populate `story_config.json`, & Run Gate 0 Bible Audit
+1. **Story Bible (`STORY_BIBLE.md`) & Initial `story_state.json`:** For AI-written or co-written series, draft `STORY_BIBLE.md` containing:
+   - Act structure & per-episode beat blueprints (each episode's goal, midpoint turn, and exact cliffhanger handoff into the next episode)
+   - **Clue & Payoff Ledger** (seeded into `story_state.json -> clueLedger` with `plantedIn` and `targetPayoff`)
+   - **Initial `characterStates`** (starting location, knowledge, and relationships in `story_state.json`)
+2. **Auto-Populate `story_config.json`:**
+   - **`qualityControl`**: Set `criticModel` to a **different model tier/variant** than your active writing session (never leave critics silently inheriting the writer's model if another tier is available), plus `maxScriptRevisionPasses: 2`, `maxWordsPerScene: 25`, and `bannedSlopPhrases`.
+   - **`visualStyle.promptPrefix`** & **`forbiddenKeywords`**: Pure descriptive style phrase with **zero trademarked studio/franchise names**.
+   - **`anchors.characters`**: Every recurring character with `silhouetteLock`, IP-safe `promptAlias`, AND a **`voiceFingerprint`** (`cadence`, `neverSays`, and 1–2 canonical `sampleLines` to prevent homogeneous AI voices).
+   - **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock`.
+   - **`anchors.locations` & `setMaps`**: Primary day/night sets with `layoutLock`, strict `leftToRight` and `fixedSides` maps, and `colorPalettes` (4–5 HEX codes per mood).
+   - **`audio` & `video`**: Choose an appropriate voice cast and title/accent colors.
+3. **Gate 0 Story Bible Audit (AI/Co-Written Series):** Invoke the **`story-critic`** subagent (using `Model` from `story_config.json -> qualityControl.criticModel`) in **Mode A (Story Bible Audit)** to check for filler episodes, broken clue payoffs, or weak voice contrast before locking anchors. Fix any Blocking defects, then show the Story Bible + `story_config.json` summary to the user for quick confirmation.
 
 ## Step 4 — Lock All Canonical Anchors & Empty Master Set Plates (BEFORE Episode 1!)
 Delegate to the `browser` subagent (`Model: "flash"`), using **language-independent UI actions** (Image-only mode icon, `16:9`, `Nano Banana 3`, `1k`, `×1`, `0 credits`):

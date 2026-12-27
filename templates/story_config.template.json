@@ -10,6 +10,25 @@
     "outputs": 1,
     "maxRetriesPerScene": 2
   },
+  "qualityControl": {
+    "criticModel": "pro",
+    "writerModelNote": "Set criticModel to a different model tier/variant than your active writing session (e.g., 'pro', 'flash', 'Gemini Carbon (High)', 'Gemini Neon (High)') so Gate 0/1/2 critics do not silently inherit the writer's model.",
+    "maxScriptRevisionPasses": 2,
+    "maxWordsPerScene": 25,
+    "minDialogueRatio": 0.40,
+    "bannedSlopPhrases": [
+      "a weight settled",
+      "something shifted",
+      "testament to",
+      "little did",
+      "tapestry",
+      "sent shivers down",
+      "a lump formed in",
+      "in that moment",
+      "unbeknownst to",
+      "couldn't shake the feeling"
+    ]
+  },
   "visualStyle": {
     "promptPrefix": "2D hand-drawn animated TV show still frame, 16:9 widescreen, bold thick black ink outlines, flat cel shading over hand-painted gouache background.",
     "preservationSuffix": "Keep the exact background architecture, prop positions, wall textures, and color palette identical to the Master Set Plate; change nothing else about the room layout.",
@@ -63,7 +82,14 @@
         "flowCategory": "characters",
         "localImage": "assets/anchors/hero.jpg",
         "silhouetteLock": "Describe exact immutable body shape, clothing, colors, and distinguishing traits here.",
-        "promptAlias": "the main protagonist character"
+        "promptAlias": "the main protagonist character",
+        "voiceFingerprint": {
+          "cadence": "Describe sentence rhythm and speech quirks (e.g., clipped anxious fragments vs. rambling run-ons).",
+          "neverSays": "Describe what this character refuses to say or how they never sound.",
+          "sampleLines": [
+            "Write 1-2 canonical dialogue lines that lock this character's voice."
+          ]
+        }
       }
     ],
     "props": [

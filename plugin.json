@@ -1,8 +1,8 @@
 {
   "name": "google-flow-story-studio",
   "displayName": "Google Flow Story Studio",
-  "version": "1.4.0",
-  "description": "End-to-end visual storytelling studio for Google Flow: Master Set Plates, room-geography setMap & HEX color palette locks, anchor-locked characters/props, Two-Gate + Physics QC subagents, zero-cost prompt/TTS linting, and zero-credit YouTube 1080p MP4 + SRT export.",
+  "version": "1.5.0",
+  "description": "End-to-end visual storytelling studio for Google Flow: Write-Backwards 3-Pass Writers' Room, persistent story_state.json world-state & clue ledger, Three-Gate QC (Gate 0 story-critic + Gate 1 continuity-inspector + Gate 2 story-alignment-reviewer) with cross-model routing, Master Set Plates, zero-cost prompt/anti-slop/TTS linting, and zero-credit YouTube 1080p MP4 + SRT export.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/egera24/google-flow-story-studio",
   "suggestedPrompts": [

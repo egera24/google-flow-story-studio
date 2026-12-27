@@ -9,7 +9,7 @@ Use this skill **only after the user explicitly approves** exporting an episode 
 
 ## YouTube Storytelling Standards Built Into `export_video.py`
 - **Opening Hook:** Optional 5–6s dramatic cold-open tease (3-shot montage + voice hook) → 2.2s slam title card (`--no-cold-open` disables it).
-- **Zero-Jitter Visual Comfort:** Pre-upscales frames to `5760px` width (`scale=5760:-2:flags=lanczos`) before FFmpeg `zoompan` to eliminate integer-rounding pixel-shudder completely; replaces harsh oscillatory screen-shake with a smooth gentle push-in.
+- **Zero-Jitter Visual Comfort:** Uses a **true float32 sub-pixel bicubic camera engine** (`torch.nn.functional.grid_sample` with NumPy float32 fallback, cosine ease-in/out, piped to FFmpeg) — eliminating FFmpeg `zoompan`'s integer-truncation pixel-shudder completely (`0.000 px` wobble), with rock-steady `static` holds and no jarring oscillatory screen-shake.
 - **Clean, Gentle Audio (Zero Harsh SFX):** Removes buzzy/synthetic procedural SFX. Supports:
   - `--audio-mode gentle_music` *(default)*: crisp narration + whisper-soft low-passed (`1.4 kHz`), 2 kHz vocal-pocket EQ-carved, auto-ducked ambient music bed.
   - `--audio-mode narration_only`: pure mastered narration with zero music or SFX.

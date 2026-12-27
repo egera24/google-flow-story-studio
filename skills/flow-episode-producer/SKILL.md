@@ -10,30 +10,30 @@ Use this skill to produce any episode (`ep01`..`epNN`) inside a project configur
 ## Step 1 — Author or Ingest `episodes/epXX/episode.json`
 Support all three authoring modes seamlessly:
 - **User-Written:** If the user supplies `story.md`, `.txt`, or pasted story text, preserve their exact narration word-for-word and structure it into ~25–32 visual scenes in `episodes/epXX/episode.json`.
-- **AI-Written:** Draft the episode scenes following the story bible and `story_config.json`, then confirm with the user if requested.
-- **Co-Written:** Take the user's beats/dialogue, polish pacing & TTS hygiene, and add visual staging.
+- **AI-Written / Co-Written (3-Pass Write-Backwards Writers' Room):**
+  1. **Pass 1 — State Load & Backwards Beat Sheet:** Read `story_state.json`, the Story Bible, `story_config.json`, and (if `epXX > ep01`) the last 5 scenes of `ep(XX-1)/episode.json`. **Write backwards:** lock the episode's **Climax & Cliffhanger Payoff FIRST**, then the **0–15s Cold-Open Hook**, then connect the 4-beat arc (*Cold Open → Escalation → Midpoint Turn → Climax/Cliffhanger*) + any due clues from `story_state.json -> clueLedger`. Cut filler beats before drafting.
+  2. **Pass 2 — Audio-First Script Draft:** Draft spoken dialogue & narration *before* image prompts, obeying every character's `voiceFingerprint` (`cadence`, `neverSays`, `sampleLines`).
+  3. **Pass 3 — Visual Staging (`episode.json`):** Convert each spoken beat into a stageable single-frame scene with `scene`, `title`, `speaker`, `mood`, `camera`, `image`, `audio`, `text`, `anchors`, and `prompt`.
 
-Each scene in `episode.json` should include:
-- `scene` (1-based int), `title`, `speaker`, `mood` (`warm` / `cold` or custom), `camera` (`zoom-in`, `zoom-out`, `pan-left`, `pan-right`, `static`), `image` (`episodes/epXX/images/scene_NN.jpg`), `audio` (`episodes/epXX/audio/scene_NN.mp3`), `text` (TTS-friendly narration), and optionally `anchors` (list of anchor IDs from `story_config.json`) + `prompt`.
-
-### Entertainment & Spoken-Script Craft (for AI-Written / Co-Written Scripts)
-*(Never override a user-written script — apply these rules when drafting or polishing scripts for maximum YouTube entertainment:)*
-- **Varied Rhythm & Contrast:** Mix flowing atmospheric sentences with crisp 3–6 word punches on reveals, scares, or jokes (avoid monotonous long walls of description OR choppy robot bullets).
-- **Dialogue-First Casting:** With multi-character TTS (`kokoro` cast), aim for **~50–60% lively character dialogue/reactions** and **~40–50% tight narration** — characters arguing, panicking, or scheming is far more entertaining than a narrator summarizing them.
-- **Show, Don't Over-Describe Visuals:** Let the artwork show props, outfits, and lighting; use narration for **subtext, sensory details (sound/smell), and inner thoughts**.
+### Entertainment, Animatic Pacing & Spoken-Script Craft (for AI-Written / Co-Written Scripts)
+*(Never override a user-written script — apply these rules when drafting or polishing scripts for maximum YouTube retention:)*
+- **3–5 Second Still-Frame Beat Rule:** Keep most scenes to **~8–22 spoken words** (~3–6 seconds) so static drawings never drag; split longer monologues across expression/angle shifts.
+- **Dialogue-First Casting:** With multi-character TTS (`orpheus` / `kokoro` cast), aim for **~50–60% lively character dialogue/reactions** and **~40–50% tight narration** — characters arguing, panicking, or scheming beats a narrator summarizing them.
+- **Show, Don't Tell (Zero Redundancy):** Let the artwork show props, poses, and lighting; use narration for **subtext, sensory details (sound/smell), and inner thoughts**.
+- **Hard-Cut Endings & Anti-Slop:** Never end scenes or episodes with a tidy moral/philosophical wrap-up (*"And in that moment, he realized..."*). Hard-cut on an action, sharp dialogue, or unanswered question. Avoid stock LLM clichés (`qualityControl.bannedSlopPhrases`).
 - **Micro-Hooks Every 60–90 Seconds:** Plant a mini-mystery, twist, or escalating obstacle every Act beat, and end every episode on a sharp cliffhanger.
 - **Orpheus 3B Inline Emotion Tags (when `audio.engine == "orpheus"`):** Sprinkle natural inline emotion tags into `"speechText"` (or `"text"` — `export_video.py` strips them automatically from `.srt` subtitles): `<gasp>`, `<sigh>`, `<chuckle>`, `<laugh>`, `<groan>`, `<sniffle>`, `<cough>`, `<yawn>` (e.g., `"<gasp> Wait—who turned off the sun?"`). Use sparingly (1 tag per emotional beat, never every line).
 
-## Step 2 — Mandatory Zero-Cost Pre-Flight Lint
-Run the bundled linter BEFORE opening Google Flow:
-```powershell
-python "<plugin_dir>/scripts/lint_prompts.py" "<project_dir>" epXX
-```
-Fix every reported error:
-- Forbidden IP keywords or ALL-CAPS prompt shouting
-- Solo-closeup IP-risk phrasing (`screaming`, `panicking`, `trapped` → use 3/4 angles, wider shelf/room context, and calmer verbs like `startled`, `bracing`, `leaning`)
-- Missing required character/prop anchor attachments
-- TTS pronunciation traps (stretched letters like `Banzaiii`/`Shhh`, ALL-CAPS words, `Psst`/`Gah`, chained em-dashes)
+## Step 2 — Mandatory Pre-Flight Lint & Gate 0 `story-critic` (BEFORE Google Flow)
+1. **Run the deterministic linter first:**
+   ```powershell
+   python "<plugin_dir>/scripts/lint_prompts.py" "<project_dir>" epXX
+   ```
+   Fix every reported error (IP keywords, geography contradictions, anchor IDs, TTS traps) and review `[AI-SLOP]`, `[PACING]`, and `[DIALOGUE-RATIO]` warnings.
+2. **Run Gate 0 — `story-critic` Subagent (for AI-Written / Co-Written scripts):**
+   Invoke `story-critic` in **Mode B (Episode Script Audit)** using **`Model` = `story_config.json -> qualityControl.criticModel`** (explicitly separate from the writer's model when configured).
+   - If verdict is `REVISE`, fix ONLY the flagged Blocking defects while preserving the lines listed under *"What Works (Preserve These!)"*.
+   - Cap total script revision loops at `qualityControl.maxScriptRevisionPasses` (default `2`) to avoid over-editing sterilization.
 
 ## Step 3 — Language-Independent Batch Generation in Google Flow
 Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scenes**:
@@ -49,17 +49,18 @@ Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scen
 - Copy downloaded images into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
 
 ## Step 4 — Mandatory Two-Gate + Physics QC (Parallel)
-Launch BOTH bundled QC subagents in parallel on **100% of the episode's images**:
+Launch BOTH bundled visual QC subagents in parallel on **100% of the episode's images** (passing `Model` from `story_config.json -> qualityControl.criticModel` when configured):
 1. **`continuity-inspector` (Gate 1 — Continuity & Physics):** Reads ALL local anchor images from `story_config.json` first, then checks character silhouettes, prop hardware/counts, set geography, surface-contact gravity (no floating objects), character footing/leverage, and relative scale.
 2. **`story-alignment-reviewer` (Gate 2 — Story & Staging):** Compares every frame side-by-side with its exact `episode.json` narration text as a first-time viewer (no confusing invisible POVs, exact narrated actions/props, mood match).
 
 Regenerate any Critical/High flagged scenes, re-verify them side-by-side against their canonical anchor images, and save the QC summary in `episodes/epXX/`.
 
-## Step 5 — Generate Free Narration Audio & Pause for User Acceptance
-Run the bundled `edge-tts` generator (uses the plugin's `.venv` Python):
-```powershell
-"<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/generate_audio.py" "<project_dir>" epXX
-```
-*(On macOS/Linux use `<plugin_dir>/.venv/bin/python`.)*
+## Step 5 — Generate Free Narration Audio, Update `story_state.json`, & Pause for User Acceptance
+1. Run the bundled audio generator (uses the plugin's `.venv` Python):
+   ```powershell
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/generate_audio.py" "<project_dir>" epXX
+   ```
+   *(On macOS/Linux use `<plugin_dir>/.venv/bin/python`.)*
+2. **Update `story_state.json`:** Record `epXX`'s 2–3 sentence summary, updated `characterStates` (locations, physical status, new knowledge), `propStates`, and `clueLedger` / `openLoops` transitions so `ep(XX+1)` starts with 100% continuity.
 
 **STOP HERE AND PRESENT RESULTS TO THE USER.** Do **NOT** run `export_video.py` automatically — wait for explicit user acceptance (and their audio mode choice: `gentle_music` or `narration_only`) before starting CPU-heavy video encoding.

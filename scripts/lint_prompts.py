@@ -30,6 +30,19 @@ TTS_BAD_PATTERNS = [
 # Common valid abbreviations allowed in narration text
 TTS_CAPS_ALLOWLIST = {"TV", "OK", "AI", "US", "UK", "AM", "PM", "ID", "II", "III", "IV"}
 
+DEFAULT_SLOP_PHRASES = [
+    "a weight settled",
+    "something shifted",
+    "testament to",
+    "little did",
+    "tapestry",
+    "sent shivers down",
+    "a lump formed in",
+    "in that moment",
+    "unbeknownst to",
+    "couldn't shake the feeling",
+]
+
 
 def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     cfg_path = project_dir / "story_config.json"
@@ -52,6 +65,14 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     forbidden = [k.lower() for k in vstyle.get("forbiddenKeywords", []) if k]
     risk_words = [k.lower() for k in vstyle.get("soloCloseupRiskWords", []) if k]
 
+    qc_cfg = cfg.get("qualityControl", {})
+    slop_phrases = [
+        p.lower() for p in qc_cfg.get("bannedSlopPhrases", DEFAULT_SLOP_PHRASES) if p
+    ]
+    max_words_per_scene = int(qc_cfg.get("maxWordsPerScene", 28))
+    min_dialogue_ratio = float(qc_cfg.get("minDialogueRatio", 0.35))
+    has_multi_cast = len(cfg.get("anchors", {}).get("characters", [])) >= 2
+
     # Collect configured anchor IDs for optional attachment checks
     known_anchors: set[str] = set()
     for group in ("characters", "props", "locations"):
@@ -71,9 +92,13 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         errors.append("Episode has 0 scenes.")
         return errors, warnings
 
+    dialogue_scenes = 0
     for sc in scenes:
         num = sc.get("scene", "?")
         text = sc.get("text", "")
+        speaker = str(sc.get("speaker", "narrator")).strip().lower()
+        if speaker and speaker != "narrator":
+            dialogue_scenes += 1
         prompt = sc.get("prompt", "")
         anchors = sc.get("anchors", None)
 
@@ -85,6 +110,22 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                 if token in TTS_CAPS_ALLOWLIST:
                     continue
                 errors.append(f"Scene {num:02d} [TTS]: '{token}' -> {reason}")
+
+        # 1b. Deterministic Anti-Slop & Animatic Pacing Checks
+        text_low = clean_tts_text.lower()
+        for phrase in slop_phrases:
+            if phrase in text_low:
+                warnings.append(
+                    f"Scene {num:02d} [AI-SLOP]: narration contains stock cliché '{phrase}' "
+                    f"(replace with concrete action, sensory detail, or subtext)"
+                )
+
+        word_count = len(re.findall(r"\b\w+(?:'\w+)?\b", clean_tts_text))
+        if word_count > max_words_per_scene:
+            warnings.append(
+                f"Scene {num:02d} [PACING]: {word_count} spoken words on a single still frame "
+                f"(limit {max_words_per_scene}; consider splitting to keep 3-6s animatic visual beats)"
+            )
 
         # 2. Prompt IP-Safety & Style Checks (if prompt is present in episode.json)
         if prompt:
@@ -139,6 +180,15 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                             f"Scene {num:02d} [ANCHORS]: unknown anchor id '{aid}' "
                             f"(not defined in story_config.json)"
                         )
+
+    # Episode-level dialogue ratio check (for multi-character casts)
+    if has_multi_cast and len(scenes) >= 8:
+        ratio = dialogue_scenes / len(scenes)
+        if ratio < min_dialogue_ratio:
+            warnings.append(
+                f"Episode [DIALOGUE-RATIO]: only {dialogue_scenes}/{len(scenes)} scenes ({ratio:.0%}) "
+                f"use non-narrator speakers (target >= {min_dialogue_ratio:.0%} for lively multi-character episodes)"
+            )
 
     return errors, warnings
 

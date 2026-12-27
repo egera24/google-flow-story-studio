@@ -8,10 +8,12 @@ Works in **any Google Flow UI language** (English, Hungarian, German, etc.) and 
 
 ## What's Inside
 - **Anchor-Locked Consistency (`story_config.json`)**: Lock canonical **Characters**, **Key Props**, and **Locations** in Google Flow *before* Episode 1 so shapes, outfits, hardware, and room layouts stay consistent.
-- **Two-Gate + Physics Visual QC Subagents (`agents/`)**:
-  - `continuity-inspector`: Loads all local anchor images first, then audits every scene for character silhouettes, prop continuity, set geography, **surface-contact gravity** (no floating objects), **character footing/leverage**, and relative scale.
-  - `story-alignment-reviewer`: Checks every frame side-by-side against its exact narration text as a first-time viewer (catches confusing "invisible POV" shots, missing narrated actions/props, and mood mismatches).
-- **Zero-Cost Pre-Flight Linter (`scripts/lint_prompts.py`)**: Catches IP-filter triggers, missing required anchor attachments, and TTS pronunciation traps (`Banzaiii`, `Shhh`, `Psst`, ALL-CAPS) *before* generating images or audio.
+- **Three-Gate Story & Visual QC Subagents (`agents/`)** *(with cross-model routing via `story_config.json -> qualityControl.criticModel`)*:
+  - `story-critic` *(Gate 0 — Pre-Production)*: Audits Story Bibles and `episode.json` scripts **before** image generation using a behavioral-anchor rubric, `story_state.json` epistemic/world-state checks, character `voiceFingerprint` distinctness, and anti-slop / anti-sterilization guardrails.
+  - `continuity-inspector` *(Gate 1 — Visual Continuity & Physics)*: Loads all local anchor images first, then audits every scene for character silhouettes, prop continuity, set geography, **surface-contact gravity** (no floating objects), **character footing/leverage**, and relative scale.
+  - `story-alignment-reviewer` *(Gate 2 — Story & Staging Alignment)*: Checks every frame side-by-side against its exact narration text as a first-time viewer (catches confusing "invisible POV" shots, missing narrated actions/props, and mood mismatches).
+- **Persistent World-State Ledger (`story_state.json`)**: Tracks episode summaries, character locations/knowledge, prop states, and planted-clue payoffs across an entire season to prevent multi-episode "character amnesia."
+- **Zero-Cost Pre-Flight Linter (`scripts/lint_prompts.py`)**: Catches IP-filter triggers, missing required anchor attachments, room-geography contradictions, TTS pronunciation traps (`Banzaiii`, `Shhh`, `Psst`, ALL-CAPS), stock AI-slop clichés, and still-frame pacing walls *before* generating images or audio.
 - **Zero-Credit YouTube Video Exporter (`scripts/export_video.py`)**: Local FFmpeg renderer with 5s cold-open tease, zero-jitter `scale=5760:-2` Ken Burns motion (no jarring screen-shake), free `edge-tts` narration, gentle auto-ducked ambient music (no harsh procedural SFX), `-14 LUFS` YouTube loudness mastering, YouTube End Screen card, and broadcast `.srt` captions.
 
 ---
