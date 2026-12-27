@@ -100,7 +100,7 @@
     "width": 1920,
     "height": 1080,
     "fps": 30,
-    "upscaleWidthBeforeZoompan": 5760,
+    "upscaleWidthBeforeZoompan": 3840,
     "titleColor": "#5be0c7",
     "accentColor": "#f4b24c",
     "endCardPrompt": "SUBSCRIBE FOR THE NEXT EPISODE"

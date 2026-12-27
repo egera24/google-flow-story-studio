@@ -21,8 +21,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
+import os
 import platform
 import re
 import struct
@@ -33,6 +35,58 @@ import wave
 from pathlib import Path
 
 SAMPLE_RATE = 48000
+
+
+def detect_video_encoder(preference: str = "auto") -> tuple[str, list[str], list[str]]:
+    """
+    Detects the best available H.264 encoder on this machine via a 0.2s FFmpeg probe.
+    Returns (label, intermediate_enc_args, final_enc_args).
+    Supports AMD AMF, NVIDIA NVENC, Intel QSV, macOS VideoToolbox, and CPU libx264 fallback.
+    """
+    null_sink = "NUL" if platform.system().lower().startswith("win") else "/dev/null"
+    candidates: list[tuple[str, str, list[str], list[str]]] = [
+        (
+            "nvenc",
+            "h264_nvenc",
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", "17"],
+            ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "18", "-profile:v", "high", "-level", "4.1"],
+        ),
+        (
+            "amf",
+            "h264_amf",
+            ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "17", "-qp_p", "17"],
+            ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-profile:v", "high", "-level", "4.1"],
+        ),
+        (
+            "qsv",
+            "h264_qsv",
+            ["-c:v", "h264_qsv", "-global_quality", "18"],
+            ["-c:v", "h264_qsv", "-global_quality", "19", "-profile:v", "high"],
+        ),
+        (
+            "videotoolbox",
+            "h264_videotoolbox",
+            ["-c:v", "h264_videotoolbox", "-q:v", "65"],
+            ["-c:v", "h264_videotoolbox", "-q:v", "65", "-profile:v", "high"],
+        ),
+    ]
+    cpu_inter = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16"]
+    cpu_final = ["-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-preset", "medium", "-crf", "18"]
+
+    if preference == "cpu":
+        return "libx264 (CPU)", cpu_inter, cpu_final
+
+    order = [c for c in candidates if preference == "auto" or c[0] == preference]
+    for key, codec, inter_args, final_args in order:
+        probe = subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=0.2", *inter_args, "-pix_fmt", "yuv420p", "-f", "mp4", null_sink],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode == 0:
+            return f"{codec} (GPU)", inter_args, final_args
+
+    return "libx264 (CPU fallback)", cpu_inter, cpu_final
 
 
 def find_font(candidates: list[str]) -> str | None:
@@ -325,6 +379,7 @@ def render_image_clip(
     height: int,
     fps: int,
     upscale_w: int,
+    enc_args: list[str],
     fade_in: float = 0.0,
     fade_out: float = 0.0,
 ) -> None:
@@ -334,7 +389,7 @@ def render_image_clip(
         [
             "ffmpeg", "-y", "-loop", "1", "-i", str(img_path),
             "-vf", vf, "-frames:v", str(frames),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an", str(out_mp4),
+            *enc_args, "-an", str(out_mp4),
         ]
     )
 
@@ -350,6 +405,7 @@ def render_title_card(
     title_color: str,
     font_title: str | None,
     font_sub: str | None,
+    enc_args: list[str],
     dur_s: float = 2.2,
 ) -> None:
     frames = int(round(dur_s * fps))
@@ -368,7 +424,7 @@ def render_title_card(
         [
             "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=#090812:s={width}x{height}:r={fps}:d={dur_s}",
             "-vf", vf, "-frames:v", str(frames),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an", str(out_mp4),
+            *enc_args, "-an", str(out_mp4),
         ]
     )
 
@@ -386,6 +442,7 @@ def render_end_card(
     font_title: str | None,
     font_sub: str | None,
     font_body: str | None,
+    enc_args: list[str],
     dur_s: float = 7.5,
 ) -> None:
     frames = int(round(dur_s * fps))
@@ -412,7 +469,7 @@ def render_end_card(
         [
             "ffmpeg", "-y", "-loop", "1", "-i", str(bg_image),
             "-vf", vf, "-frames:v", str(frames),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an", str(out_mp4),
+            *enc_args, "-an", str(out_mp4),
         ]
     )
 
@@ -437,6 +494,8 @@ def export_episode(
     ep_id: str,
     enable_cold_open: bool = True,
     audio_mode: str | None = None,
+    encoder_pref: str = "auto",
+    workers: int = 4,
 ) -> None:
     cfg_path = project_dir / "story_config.json"
     ep_json = project_dir / "episodes" / ep_id / "episode.json"
@@ -456,10 +515,12 @@ def export_episode(
     width = int(vcfg.get("width", 1920))
     height = int(vcfg.get("height", 1080))
     fps = int(vcfg.get("fps", 30))
-    upscale_w = int(vcfg.get("upscaleWidthBeforeZoompan", 5760))
+    upscale_w = int(vcfg.get("upscaleWidthBeforeZoompan", 3840))
     title_color = vcfg.get("titleColor", "#5be0c7")
     accent_color = vcfg.get("accentColor", "#f4b24c")
     end_prompt = vcfg.get("endCardPrompt", "SUBSCRIBE FOR THE NEXT EPISODE")
+    enc_label, inter_enc, final_enc = detect_video_encoder(encoder_pref)
+    workers = max(1, min(workers, os.cpu_count() or 4))
 
     if audio_mode is None:
         audio_mode = cfg.get("audio", {}).get("defaultAudioMode", "gentle_music")
@@ -481,7 +542,7 @@ def export_episode(
     font_title, font_sub, font_body = resolve_fonts()
 
     print(f"=== Exporting {series_title} S01E{ep_num:02d}: {ep_title} ===")
-    print(f"Scenes: {len(scenes)} | Cold Open: {'ON' if enable_cold_open else 'OFF'} | Audio: {audio_mode}")
+    print(f"Scenes: {len(scenes)} | Cold Open: {'ON' if enable_cold_open else 'OFF'} | Audio: {audio_mode} | Encoder: {enc_label} | Workers: {workers} | Supersample: {upscale_w}px")
 
     with tempfile.TemporaryDirectory(prefix=f"flowstory_{ep_id}_") as tmp_str:
         tmp = Path(tmp_str)
@@ -509,7 +570,7 @@ def export_episode(
                 cpath = tmp / f"clip_cold_{idx:02d}.mp4"
                 render_image_clip(
                     project_dir / sh["image"], cpath, shot_dur, "zoom-in",
-                    width, height, fps, upscale_w, fade_in=0.25 if idx == 0 else 0.0,
+                    width, height, fps, upscale_w, inter_enc, fade_in=0.25 if idx == 0 else 0.0,
                 )
                 clip_paths.append(cpath)
             cursor += tease_total
@@ -518,13 +579,14 @@ def export_episode(
             title_clip = tmp / "clip_title.mp4"
             render_title_card(
                 title_clip, series_title, ep_num, ep_title, width, height, fps,
-                title_color, font_title, font_sub, dur_s=title_dur,
+                title_color, font_title, font_sub, inter_enc, dur_s=title_dur,
             )
             clip_paths.append(title_clip)
             mood_spans.append((cursor, cursor + title_dur, "cold"))
             cursor += title_dur
 
-        print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes...")
+        print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes ({workers} parallel workers)...")
+        scene_jobs: list[tuple[int, Path, Path, float, str, float, float, str]] = []
         prev_mood: str | None = None
         for idx, sc in enumerate(scenes):
             sc_num = int(sc["scene"])
@@ -541,11 +603,8 @@ def export_episode(
             fade_out = 0.30 if (idx == len(scenes) - 1 or next_mood != mood) else 0.0
 
             cpath = tmp / f"clip_sc_{sc_num:02d}.mp4"
-            render_image_clip(
-                project_dir / sc["image"], cpath, scene_dur, camera,
-                width, height, fps, upscale_w, fade_in=fade_in, fade_out=fade_out,
-            )
             clip_paths.append(cpath)
+            scene_jobs.append((sc_num, project_dir / sc["image"], cpath, scene_dur, camera, fade_in, fade_out, mood))
 
             voice_start = cursor + lead_in
             voice_tracks.append((voice_start, aud_path))
@@ -557,14 +616,25 @@ def export_episode(
                 mood_spans.append((cursor, cursor + scene_dur, mood))
             cursor += scene_dur
             prev_mood = mood
-            print(f"  Scene {sc_num:02d}/{len(scenes)} ({scene_dur:.1f}s, {camera}, {mood})")
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(
+                    render_image_clip, img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo
+                ): (sc_n, dur, cam, md)
+                for (sc_n, img_p, out_p, dur, cam, fi, fo, md) in scene_jobs
+            }
+            for fut in as_completed(futs):
+                sc_n, dur, cam, md = futs[fut]
+                fut.result()
+                print(f"  Scene {sc_n:02d}/{len(scenes)} done ({dur:.1f}s, {cam}, {md})")
 
         end_dur = 7.5
         print(f"[3/5] Rendering YouTube End Screen ({end_dur:.1f}s)...")
         end_clip = tmp / "clip_end.mp4"
         render_end_card(
             project_dir / scenes[-1]["image"], end_clip, next_ep_label, end_prompt,
-            width, height, fps, title_color, accent_color, font_title, font_sub, font_body, dur_s=end_dur,
+            width, height, fps, title_color, accent_color, font_title, font_sub, font_body, inter_enc, dur_s=end_dur,
         )
         clip_paths.append(end_clip)
         mood_spans.append((cursor, cursor + end_dur, "cold"))
@@ -640,10 +710,9 @@ def export_episode(
             [
                 "ffmpeg", "-y", "-i", str(video_only), "-i", str(premix_wav),
                 "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
+                *final_enc,
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
                 "-color_trc", "bt709", "-color_range", "tv",
-                "-preset", "medium", "-crf", "18",
                 "-af", f"{loud_filter},alimiter=limit=0.88:attack=2:release=40:level=disabled",
                 "-ar", str(SAMPLE_RATE), "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart", "-t", f"{total_dur:.3f}", str(out_mp4),
@@ -661,8 +730,10 @@ def main() -> None:
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
     parser.add_argument("--no-cold-open", action="store_true", help="Skip the 5-6s cold-open tease")
     parser.add_argument("--audio-mode", choices=["gentle_music", "narration_only"], default=None)
+    parser.add_argument("--encoder", choices=["auto", "amf", "nvenc", "qsv", "videotoolbox", "cpu"], default="auto")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel scene rendering workers (default: 4)")
     args = parser.parse_args()
-    export_episode(Path(args.project_dir).resolve(), args.episode, not args.no_cold_open, args.audio_mode)
+    export_episode(Path(args.project_dir).resolve(), args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers)
 
 
 if __name__ == "__main__":
