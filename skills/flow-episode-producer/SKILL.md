@@ -16,6 +16,13 @@ Support all three authoring modes seamlessly:
 Each scene in `episode.json` should include:
 - `scene` (1-based int), `title`, `speaker`, `mood` (`warm` / `cold` or custom), `camera` (`zoom-in`, `zoom-out`, `pan-left`, `pan-right`, `static`), `image` (`episodes/epXX/images/scene_NN.jpg`), `audio` (`episodes/epXX/audio/scene_NN.mp3`), `text` (TTS-friendly narration), and optionally `anchors` (list of anchor IDs from `story_config.json`) + `prompt`.
 
+### Entertainment & Spoken-Script Craft (for AI-Written / Co-Written Scripts)
+*(Never override a user-written script — apply these rules when drafting or polishing scripts for maximum YouTube entertainment:)*
+- **Varied Rhythm & Contrast:** Mix flowing atmospheric sentences with crisp 3–6 word punches on reveals, scares, or jokes (avoid monotonous long walls of description OR choppy robot bullets).
+- **Dialogue-First Casting:** With multi-character TTS (`kokoro` cast), aim for **~50–60% lively character dialogue/reactions** and **~40–50% tight narration** — characters arguing, panicking, or scheming is far more entertaining than a narrator summarizing them.
+- **Show, Don't Over-Describe Visuals:** Let the artwork show props, outfits, and lighting; use narration for **subtext, sensory details (sound/smell), and inner thoughts**.
+- **Micro-Hooks Every 60–90 Seconds:** Plant a mini-mystery, twist, or escalating obstacle every Act beat, and end every episode on a sharp cliffhanger.
+
 ## Step 2 — Mandatory Zero-Cost Pre-Flight Lint
 Run the bundled linter BEFORE opening Google Flow:
 ```powershell

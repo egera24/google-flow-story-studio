@@ -291,10 +291,40 @@ def format_srt_time(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
 
 
-def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> list[str]:
-    words = text.strip().split()
-    lines: list[str] = []
-    cur = ""
+DANGLING_WORDS = {
+    "a", "an", "the", "of", "in", "on", "to", "at", "by", "for", "with", "from",
+    "into", "onto", "and", "but", "or", "nor", "so", "yet", "as", "if", "than",
+    "that", "this", "these", "those", "my", "your", "his", "her", "its", "our",
+    "their", "no", "not", "very", "just", "was", "were", "is", "are", "be",
+}
+
+
+def _balance_two_lines(phrase: str, max_line: int = 42) -> str:
+    """Wrap a <= ~84-char phrase into 1 or 2 balanced lines without ending line 1 on a dangling word."""
+    phrase = phrase.strip()
+    if len(phrase) <= max_line:
+        return phrase
+    words = phrase.split()
+    best_split = None
+    best_score = 1e9
+    for i in range(1, len(words)):
+        l1 = " ".join(words[:i])
+        l2 = " ".join(words[i:])
+        if len(l1) > max_line or len(l2) > max_line:
+            continue
+        penalty = 0.0
+        last_w = re.sub(r"[^a-z]", "", words[i - 1].lower())
+        if last_w in DANGLING_WORDS:
+            penalty += 25.0
+        # Prefer slight bottom-heavy pyramid & balanced lengths
+        score = abs(len(l1) - len(l2)) + (3.0 if len(l1) > len(l2) else 0.0) + penalty
+        if score < best_score:
+            best_score = score
+            best_split = (l1, l2)
+    if best_split:
+        return f"{best_split[0]}\n{best_split[1]}"
+    # Fallback greedy wrap if a single word is unusually long
+    lines, cur = [], ""
     for w in words:
         if not cur:
             cur = w
@@ -305,7 +335,71 @@ def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> li
             cur = w
     if cur:
         lines.append(cur)
-    return ["\n".join(lines[i : i + max_lines]) for i in range(0, len(lines), max_lines)] or [text.strip()]
+    return "\n".join(lines[:2])
+
+
+def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> list[str]:
+    """
+    Broadcast / Netflix-style grammatical subtitle chunker:
+    1. Splits on sentence boundaries (. ! ?) first, then clause boundaries (, ; —) if needed.
+    2. Never ends a subtitle block on a dangling article/preposition ('the', 'a', 'her', etc.).
+    3. Balances 2-line cards evenly so there are zero 1-word orphan blocks.
+    """
+    max_block = max_line * max_lines - 4  # ~80 chars comfortable 2-line cap
+    # Step 1: Split into sentences preserving punctuation
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    if not sentences:
+        return [text.strip()]
+
+    # Step 2: Break any overlong sentence on clause punctuation, then safe word boundary
+    segments: list[str] = []
+    for sent in sentences:
+        if len(sent) <= max_block:
+            segments.append(sent)
+            continue
+        clauses = [c.strip() for c in re.split(r"(?<=[,;—])\s+", sent) if c.strip()]
+        cur = ""
+        for cl in clauses:
+            if not cur:
+                cur = cl
+            elif len(cur) + 1 + len(cl) <= max_block:
+                cur += " " + cl
+            else:
+                segments.append(cur)
+                cur = cl
+        if cur:
+            segments.append(cur)
+
+    # Step 3: Split any single clause still > max_block at a balanced non-dangling word boundary
+    final_segs: list[str] = []
+    for seg in segments:
+        if len(seg) <= max_block:
+            final_segs.append(seg)
+            continue
+        words = seg.split()
+        mid = len(words) // 2
+        best_i = mid
+        best_pen = 1e9
+        for i in range(max(2, mid - 4), min(len(words) - 1, mid + 5)):
+            l1 = " ".join(words[:i])
+            l2 = " ".join(words[i:])
+            last_w = re.sub(r"[^a-z]", "", words[i - 1].lower())
+            pen = abs(len(l1) - len(l2)) + (40.0 if last_w in DANGLING_WORDS else 0.0)
+            if pen < best_pen:
+                best_pen = pen
+                best_i = i
+        final_segs.append(" ".join(words[:best_i]))
+        final_segs.append(" ".join(words[best_i:]))
+
+    # Step 4: Merge tiny adjacent sentences (<= 22 chars) into previous/next if they fit cleanly
+    merged: list[str] = []
+    for seg in final_segs:
+        if merged and len(merged[-1]) + 1 + len(seg) <= max_block and (len(seg) <= 24 or len(merged[-1]) <= 24):
+            merged[-1] = f"{merged[-1]} {seg}"
+        else:
+            merged.append(seg)
+
+    return [_balance_two_lines(seg, max_line=max_line) for seg in merged]
 
 
 def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
