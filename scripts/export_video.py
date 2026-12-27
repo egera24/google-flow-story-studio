@@ -405,7 +405,9 @@ def wrap_caption_chunks(text: str, max_line: int = 42, max_lines: int = 2) -> li
 def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
     out_lines: list[str] = []
     idx = 1
-    for start_s, end_s, text in cues:
+    for start_s, end_s, raw_text in cues:
+        # Strip any inline Orpheus emotion tags (<gasp>, <sigh>, <chuckle>, etc.) from visible YouTube captions
+        text = re.sub(r"<[a-zA-Z_]+>\s*", "", raw_text).strip()
         chunks = wrap_caption_chunks(text)
         total_chars = sum(len(c) for c in chunks) or 1
         cur_t = start_s

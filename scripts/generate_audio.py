@@ -84,6 +84,53 @@ def wav_to_mp3(wav_path: Path, mp3_path: Path) -> None:
         raise RuntimeError(f"FFmpeg WAV->MP3 failed: {proc.stderr[-500:]}")
 
 
+def generate_orpheus(
+    scenes: list[dict],
+    audio_dir: Path,
+    audio_cfg: dict,
+    force: bool,
+    only_scenes: set[int] | None,
+) -> tuple[int, list[int]]:
+    import soundfile as sf
+    from orpheus_engine import OrpheusLocalSession
+
+    plugin_dir = Path(__file__).resolve().parent.parent
+    cast = audio_cfg.get("orpheusCast", {})
+    default_prof = cast.get("narrator", {"voice": "dan", "temperature": 0.55})
+
+    ok_count = 0
+    failed: list[int] = []
+    with OrpheusLocalSession(plugin_dir / ".models") as session, tempfile.TemporaryDirectory(prefix="orpheus_tts_") as tmp_str:
+        tmp = Path(tmp_str)
+        for sc in scenes:
+            num = int(sc["scene"])
+            if only_scenes is not None and num not in only_scenes:
+                continue
+            out_path = audio_dir / f"scene_{num:02d}.mp3"
+            if not force and only_scenes is None and out_path.exists() and out_path.stat().st_size > 1000:
+                print(f"  [SKIP] {out_path.name}")
+                ok_count += 1
+                continue
+
+            speaker = str(sc.get("speaker", "narrator")).lower()
+            prof = cast.get(speaker, default_prof)
+            voice = prof.get("voice", default_prof.get("voice", "dan"))
+            temp = float(prof.get("temperature", 0.6))
+            spoken = (sc.get("speechText") or sc.get("text", "")).strip()
+
+            try:
+                samples, sr = session.synthesize(spoken, voice=voice, temperature=temp)
+                wav_tmp = tmp / f"scene_{num:02d}.wav"
+                sf.write(str(wav_tmp), samples, sr)
+                wav_to_mp3(wav_tmp, out_path)
+                print(f"  [OK] {out_path.name} ({speaker} -> orpheus:{voice}, temp={temp})")
+                ok_count += 1
+            except Exception as exc:
+                print(f"  [FAIL] {out_path.name} ({type(exc).__name__}: {exc})")
+                failed.append(num)
+    return ok_count, failed
+
+
 def generate_kokoro(
     scenes: list[dict],
     audio_dir: Path,
@@ -240,7 +287,9 @@ def generate_episode_audio(
     scenes = data.get("scenes", [])
     print(f"Generating multi-character narration [engine={engine}] for {ep_id} ({len(scenes)} scenes)...")
 
-    if engine == "kokoro":
+    if engine == "orpheus":
+        ok_count, failed = generate_orpheus(scenes, audio_dir, audio_cfg, force, only_scenes)
+    elif engine == "kokoro":
         ok_count, failed = generate_kokoro(scenes, audio_dir, audio_cfg, force, only_scenes)
     else:
         ok_count, failed = asyncio.run(generate_edge(scenes, audio_dir, audio_cfg, force, only_scenes))
@@ -255,7 +304,7 @@ def main() -> None:
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
     parser.add_argument("--force", action="store_true", help="Regenerate all scenes even if mp3 exists")
     parser.add_argument("--scenes", default="", help="Comma-separated scene numbers to regenerate, e.g. 5,9,18")
-    parser.add_argument("--engine", choices=["kokoro", "edge_tts"], default=None, help="Override audio engine")
+    parser.add_argument("--engine", choices=["orpheus", "kokoro", "edge_tts"], default=None, help="Override audio engine")
     args = parser.parse_args()
 
     only = {int(x.strip()) for x in args.scenes.split(",") if x.strip()} if args.scenes else None

@@ -77,9 +77,10 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         prompt = sc.get("prompt", "")
         anchors = sc.get("anchors", None)
 
-        # 1. TTS Pronunciation Checks
+        # 1. TTS Pronunciation Checks (ignore valid Orpheus emotion tags like <gasp>, <sigh>, <chuckle>)
+        clean_tts_text = re.sub(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", "", text, flags=re.IGNORECASE)
         for pat, reason in TTS_BAD_PATTERNS:
-            for m in pat.finditer(text):
+            for m in pat.finditer(clean_tts_text):
                 token = m.group(0)
                 if token in TTS_CAPS_ALLOWLIST:
                     continue

@@ -22,6 +22,7 @@ Each scene in `episode.json` should include:
 - **Dialogue-First Casting:** With multi-character TTS (`kokoro` cast), aim for **~50–60% lively character dialogue/reactions** and **~40–50% tight narration** — characters arguing, panicking, or scheming is far more entertaining than a narrator summarizing them.
 - **Show, Don't Over-Describe Visuals:** Let the artwork show props, outfits, and lighting; use narration for **subtext, sensory details (sound/smell), and inner thoughts**.
 - **Micro-Hooks Every 60–90 Seconds:** Plant a mini-mystery, twist, or escalating obstacle every Act beat, and end every episode on a sharp cliffhanger.
+- **Orpheus 3B Inline Emotion Tags (when `audio.engine == "orpheus"`):** Sprinkle natural inline emotion tags into `"speechText"` (or `"text"` — `export_video.py` strips them automatically from `.srt` subtitles): `<gasp>`, `<sigh>`, `<chuckle>`, `<laugh>`, `<groan>`, `<sniffle>`, `<cough>`, `<yawn>` (e.g., `"<gasp> Wait—who turned off the sun?"`). Use sparingly (1 tag per emotional beat, never every line).
 
 ## Step 2 — Mandatory Zero-Cost Pre-Flight Lint
 Run the bundled linter BEFORE opening Google Flow:
