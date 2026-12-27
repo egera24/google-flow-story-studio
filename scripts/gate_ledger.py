@@ -32,10 +32,10 @@ GATE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 }
 
 STAGE_REQUIREMENTS: dict[str, list[str]] = {
-    "images": ["lint"],
-    "audio": ["lint", "images_precheck"],
-    "export": ["lint", "images_precheck", "visual_qc", "audio_qa", "audio_review"],
-    "all": ["lint", "images_precheck", "visual_qc", "audio_qa", "audio_review", "video_qa"],
+    "images": ["lint", "script_critic"],
+    "audio": ["lint", "script_critic", "images_precheck"],
+    "export": ["lint", "script_critic", "images_precheck", "visual_qc", "audio_qa", "audio_review"],
+    "all": ["lint", "script_critic", "images_precheck", "visual_qc", "audio_qa", "audio_review", "video_qa"],
 }
 
 

@@ -30,10 +30,14 @@ Support all three authoring modes seamlessly:
    python "<plugin_dir>/scripts/lint_prompts.py" "<project_dir>" epXX
    ```
    Fix every reported error (IP keywords, geography contradictions, anchor IDs, TTS traps) and review `[AI-SLOP]`, `[PACING]`, and `[DIALOGUE-RATIO]` warnings.
-2. **Run Gate 0 — `story-critic` Subagent (for AI-Written / Co-Written scripts):**
-   Invoke `story-critic` in **Mode B (Episode Script Audit)** using **`Model` = `story_config.json -> qualityControl.criticModel`** (default **`Gemini Helium (High)`** when writing with Neon; fallback **`Gemini Hydrogen (High)`** from `criticFallbackModel`). Never inherit the writer's model.
-   - If verdict is `REVISE`, fix ONLY the flagged Blocking defects while preserving the lines listed under *"What Works (Preserve These!)"*.
-   - Cap total script revision loops at `qualityControl.maxScriptRevisionPasses` (default `2`) to avoid over-editing sterilization.
+2. **Run Gate 0 — `story-critic` Subagent (ALL authoring modes):**
+   Invoke `story-critic` using **`Model` = `story_config.json -> qualityControl.criticModel`** (default **`Gemini Helium (High)`** when writing with Neon; fallback **`Gemini Hydrogen (High)`** from `criticFallbackModel`). Never inherit the writer's model.
+   - **AI-Written / Co-Written (`Mode B — Episode Script Audit`):** If verdict is `REVISE`, fix ONLY the flagged Blocking defects while preserving the lines listed under *"What Works (Preserve These!)"* (cap total revision loops at `qualityControl.maxScriptRevisionPasses`, default `2`).
+   - **User-Written (`Mode C — Read-Only, Zero-Rewrite Continuity Audit`):** Audits **only** objective continuity (timeline handoff, `story_state.json` epistemic integrity, prop/blocking/set contradictions, and visual prompt stageability) with **zero prose rewrites**. If Mode C returns `AUTHOR_REVIEW`, present the margin-notes table to the user so they decide which items to edit surgically vs. keep as intentional choices.
+   - Once Gate 0 passes (or the user confirms Mode C notes), stamp the fail-closed gate ledger:
+     ```powershell
+     "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record script_critic --pass --details "Gate 0 PASS"
+     ```
 
 ## Step 3 — Language-Independent Batch Generation in Google Flow
 Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scenes**:

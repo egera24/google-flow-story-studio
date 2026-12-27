@@ -48,8 +48,22 @@ When asked to audit an episode (`epXX`):
 
 ---
 
+## Mode C — User-Written Script Continuity Audit (Read-Only, Zero-Rewrite)
+When auditing a **user-written** `episodes/epXX/episode.json` BEFORE Google Flow:
+> **Strict Zero-Rewrite Rule (Preserve Authorial Voice):** You are a **read-only Continuity Editor**, NEVER a rewriter. **Do NOT rewrite, paraphrase, or polish the author's prose, dialogue, rhythm, or style.** Do NOT flag stylistic preferences, pacing taste, or "AI-slop" opinions unless the user explicitly asks for developmental notes.
+
+1. Read `story_config.json`, `story_state.json`, `STORY_BIBLE.md` (if present), `episodes/epXX/episode.json`, and — if `epXX > ep01` — the **last 5 scenes** of `episodes/ep(XX-1)/episode.json`.
+2. Audit **ONLY objective continuity & visual stageability**:
+   - **Timeline & Episode Handoff:** Does Scene 1 contradict the ending/cliffhanger state of `ep(XX-1)`?
+   - **Epistemic Integrity:** Does any character mention a clue, secret, or event they were not present to witness (per `story_state.json -> characterStates`)?
+   - **Prop, Blocking & Set Continuity:** Does any prop's location/state, character physical state (injury, outfit, held item), or room geography contradict `story_state.json`, `story_config.json -> setMaps`, or an earlier scene in `epXX`?
+   - **Single-Frame Visualizability (Prompts Only):** Are any visual `prompt` staging beats unstageable or mismatched to the user's exact narration text? (Only suggest prompt/staging tweaks, never narration rewrites.)
+3. Output a concise **Margin Notes Table** (exact quote + 1-sentence discrepancy + canonical source it conflicts with) and let the author decide whether each flag is a genuine plot hole (surgical 1–3 line edit by the author) or an intentional stylistic choice/red herring.
+
+---
+
 ## Output Format (Critique-Before-Verdict)
 1. **Concrete Defects Table** (list EVERY Blocking and Minor issue first):
-   `| Location (Scene # / Ep #) | Axis | Severity (Blocking / Minor) | Exact Quote or Issue | Concrete Fix |`
-2. **What Works (Preserve These!):** 2–3 bullets naming strong lines, jokes, or beats the writer MUST NOT flatten during revision.
-3. **Final Verdict:** `PASS` (0 Blocking issues) or `REVISE` (1+ Blocking issues — cap total revision loops at `qualityControl.maxScriptRevisionPasses`, default `2`).
+   `| Location (Scene # / Ep #) | Axis | Severity (Blocking / Minor) | Exact Quote or Issue | Concrete Fix (or Margin Note in Mode C — zero prose rewrites) |`
+2. **What Works (Preserve These!):** 2–3 bullets naming strong lines, jokes, or beats the writer MUST NOT flatten during revision *(Modes A & B)*.
+3. **Final Verdict:** `PASS` (0 Blocking issues), `REVISE` (1+ Blocking issues in Modes A & B — cap total revision loops at `qualityControl.maxScriptRevisionPasses`, default `2`), or `AUTHOR_REVIEW` (Mode C when 1+ continuity discrepancies are flagged for the user to confirm or tweak).
