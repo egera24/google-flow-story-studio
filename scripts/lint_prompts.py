@@ -103,8 +103,12 @@ def lint_episode(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             for prop_phrase, expected_side in fixed_sides.items():
                 wrong_side = "left" if expected_side == "right" else "right"
                 # Flag patterns like "calendar on the left", "left wall calendar", "left-side calendar"
+                # while ignoring relative prepositions like "to the left of the radio" (which places
+                # *another* object left of the radio, keeping the radio itself on the right).
                 pat_after = re.compile(rf"\b{re.escape(prop_phrase)}\b[^.;,]{{0,28}}\b{wrong_side}\b")
-                pat_before = re.compile(rf"\b{wrong_side}\b(?:\s+\w+){{0,3}}\s+{re.escape(prop_phrase)}\b")
+                pat_before = re.compile(
+                    rf"\b{wrong_side}\b(?!\s+of\b)(?:\s+\w+){{0,3}}\s+{re.escape(prop_phrase)}\b"
+                )
                 if pat_after.search(p_low) or pat_before.search(p_low):
                     errors.append(
                         f"Scene {num:02d} [SET-GEOGRAPHY]: '{prop_phrase}' placed on '{wrong_side}', "
