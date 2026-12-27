@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 
@@ -423,6 +424,7 @@ def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
 
 # ---------------------------------------------------------------------------
 # True Float32 Sub-Pixel Bicubic Camera Engine (0.000 px Jitter)
+# Priority: 1. OpenGL 3.3 GPU Shader (moderngl)  2. PyTorch CPU  3. NumPy CPU
 # ---------------------------------------------------------------------------
 try:
     import numpy as _np
@@ -430,11 +432,188 @@ except ImportError:
     _np = None
 
 try:
+    import moderngl as _mgl
+except ImportError:
+    _mgl = None
+
+try:
     import torch as _torch
     import torch.nn.functional as _F
 except ImportError:
     _torch = None
     _F = None
+
+_GL_LOCAL = threading.local()
+
+_GL_VERT_SRC = """
+#version 330
+in vec2 in_pos;
+out vec2 v_uv;
+void main() {
+    gl_Position = vec4(in_pos, 0.0, 1.0);
+    v_uv = in_pos * 0.5 + 0.5;
+}
+"""
+
+_GL_FRAG_SRC = """
+#version 330
+uniform sampler2D u_tex;
+uniform vec2 u_size;
+uniform float u_zoom;
+uniform vec2 u_center;
+uniform float u_fade;
+in vec2 v_uv;
+out vec4 fragColor;
+
+vec4 catmullRomWeights(float f) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    return vec4(
+        -0.5 * f3 + f2 - 0.5 * f,
+         1.5 * f3 - 2.5 * f2 + 1.0,
+        -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+         0.5 * f3 - 0.5 * f2
+    );
+}
+
+vec3 sampleBicubic(vec2 uv) {
+    vec2 coord = uv * u_size - 0.5;
+    vec2 base = floor(coord);
+    vec2 f = coord - base;
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+    ivec2 maxCoord = ivec2(u_size) - ivec2(1);
+
+    vec3 col = vec3(0.0);
+    for (int j = -1; j <= 2; j++) {
+        int iy = clamp(int(base.y) + j, 0, maxCoord.y);
+        vec3 row = vec3(0.0);
+        for (int i = -1; i <= 2; i++) {
+            int ix = clamp(int(base.x) + i, 0, maxCoord.x);
+            row += texelFetch(u_tex, ivec2(ix, iy), 0).rgb * wx[i + 1];
+        }
+        col += row * wy[j + 1];
+    }
+    return clamp(col, 0.0, 1.0);
+}
+
+void main() {
+    vec2 ndc = (v_uv * 2.0 - 1.0) / u_zoom + u_center;
+    vec2 suv = ndc * 0.5 + 0.5;
+    vec3 color = sampleBicubic(suv);
+
+    // Smooth GPU vignette (matches FFmpeg vignette=PI/5)
+    vec2 d = (v_uv - 0.5) * 2.0;
+    float r = sqrt(dot(d, d) * 0.5);
+    float vig = cos(min(r * 0.62831853, 1.57079633));
+    color *= (vig * vig) * u_fade;
+
+    fragColor = vec4(color, 1.0);
+}
+"""
+
+
+def _probe_gl_renderer() -> str | None:
+    if _mgl is None:
+        return None
+    try:
+        ctx = _mgl.create_standalone_context()
+        renderer = str(ctx.info.get("GL_RENDERER", "OpenGL 3.3 GPU"))
+        ctx.release()
+        return renderer
+    except Exception:
+        return None
+
+
+def _get_gl_pipeline(width: int, height: int):
+    state = getattr(_GL_LOCAL, "state", None)
+    if state is not None and state["size"] == (width, height):
+        return state
+    ctx = _mgl.create_standalone_context()
+    prog = ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_FRAG_SRC)
+    quad = _np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype=_np.float32)
+    vbo = ctx.buffer(quad.tobytes())
+    vao = ctx.simple_vertex_array(prog, vbo, "in_pos")
+    out_tex = ctx.texture((width, height), 3)
+    fbo = ctx.framebuffer(color_attachments=[out_tex])
+    read_buf = bytearray(width * height * 3)
+    state = {
+        "size": (width, height),
+        "ctx": ctx,
+        "prog": prog,
+        "vao": vao,
+        "fbo": fbo,
+        "buf": read_buf,
+    }
+    _GL_LOCAL.state = state
+    return state
+
+
+def _render_image_clip_gpu(
+    img_path: Path,
+    out_mp4: Path,
+    frames: int,
+    camera: str,
+    width: int,
+    height: int,
+    fps: int,
+    enc_args: list[str],
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+) -> None:
+    """
+    All-in-one GPU shader pass (OpenGL 3.3 via moderngl):
+    Exact float32 Catmull-Rom bicubic zoom/pan + vignette + fade-in/out on GPU,
+    piped straight into FFmpeg (h264_amf / h264_nvenc / libx264).
+    """
+    raw_rgb = _decode_image_rgb(img_path, width, height)
+    st = _get_gl_pipeline(width, height)
+    ctx, prog, vao, fbo, buf = st["ctx"], st["prog"], st["vao"], st["fbo"], st["buf"]
+
+    src_tex = ctx.texture((width, height), 3, raw_rgb)
+    src_tex.use(location=0)
+    prog["u_tex"].value = 0
+    prog["u_size"].value = (float(width), float(height))
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps),
+        "-i", "pipe:0",
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        "-frames:v", str(frames),
+        *enc_args, "-an", str(out_mp4),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    fmax = max(1, frames - 1)
+    dur = frames / fps
+
+    try:
+        fbo.use()
+        for i in range(frames):
+            z, cx, cy = _camera_params(camera, i / fmax)
+            t_sec = i / fps
+            fade = 1.0
+            if fade_in > 0.01 and t_sec < fade_in:
+                fade = min(fade, max(0.0, t_sec / fade_in))
+            if fade_out > 0.01 and t_sec > dur - fade_out:
+                fade = min(fade, max(0.0, (dur - t_sec) / fade_out))
+            prog["u_zoom"].value = float(z)
+            prog["u_center"].value = (float(cx), float(cy))
+            prog["u_fade"].value = float(fade)
+            vao.render(_mgl.TRIANGLE_STRIP)
+            fbo.read_into(buf, components=3)
+            proc.stdin.write(buf)
+    finally:
+        src_tex.release()
+        proc.stdin.close()
+
+    stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    ret = proc.wait()
+    if ret != 0:
+        print(f"\n[FFMPEG ERROR] GPU sub-pixel clip render failed for {img_path}:\n{stderr[-2500:]}")
+        sys.exit(ret)
 
 
 def _camera_params(camera: str, t: float) -> tuple[float, float, float]:
@@ -637,8 +816,14 @@ def render_image_clip(
     enc_args: list[str],
     fade_in: float = 0.0,
     fade_out: float = 0.0,
+    use_gpu_shader: bool = True,
 ) -> None:
     frames = max(1, int(round(dur_s * fps)))
+    if use_gpu_shader and _mgl is not None and _np is not None:
+        _render_image_clip_gpu(
+            img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out
+        )
+        return
     if _np is not None:
         _render_image_clip_subpixel(
             img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out
@@ -845,7 +1030,11 @@ def export_episode(
             mood_spans.append((cursor, cursor + title_dur, "cold"))
             cursor += title_dur
 
-        print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes ({workers} parallel workers)...")
+        gl_renderer = _probe_gl_renderer()
+        use_gpu_shader = gl_renderer is not None
+        eff_workers = min(workers, 2) if use_gpu_shader else workers
+        motion_label = f"OpenGL 3.3 GPU ({gl_renderer})" if use_gpu_shader else ("PyTorch CPU bicubic" if _torch is not None else "NumPy CPU bilinear")
+        print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes ({motion_label}, {eff_workers} worker(s))...")
         scene_jobs: list[tuple[int, Path, Path, float, str, float, float, str]] = []
         prev_mood: str | None = None
         for idx, sc in enumerate(scenes):
@@ -877,12 +1066,12 @@ def export_episode(
             cursor += scene_dur
             prev_mood = mood
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            if _torch is not None:
-                _torch.set_num_threads(max(1, (os.cpu_count() or 4) // max(1, workers)))
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            if not use_gpu_shader and _torch is not None:
+                _torch.set_num_threads(max(1, (os.cpu_count() or 4) // max(1, eff_workers)))
             futs = {
                 pool.submit(
-                    render_image_clip, img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo
+                    render_image_clip, img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo, use_gpu_shader
                 ): (sc_n, dur, cam, md)
                 for (sc_n, img_p, out_p, dur, cam, fi, fo, md) in scene_jobs
             }

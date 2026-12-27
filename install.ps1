@@ -37,9 +37,9 @@ if (-not $py) {
         Write-Host "Creating isolated Python virtual environment (.venv)..." -ForegroundColor Cyan
         & python -m venv (Join-Path $TargetDir ".venv")
     }
-    Write-Host "Installing/updating kokoro-onnx, soundfile, and edge-tts in plugin .venv..." -ForegroundColor Cyan
-    & $venvPy -m pip install --quiet --upgrade kokoro-onnx soundfile edge-tts
-    Write-Host "[OK] Python .venv + Kokoro-82M (offline) + edge-tts ready." -ForegroundColor Green
+    Write-Host "Installing/updating kokoro-onnx, soundfile, edge-tts, and moderngl (GPU video) in plugin .venv..." -ForegroundColor Cyan
+    & $venvPy -m pip install --quiet --upgrade kokoro-onnx soundfile edge-tts moderngl
+    Write-Host "[OK] Python .venv + Kokoro-82M (offline) + edge-tts + moderngl GPU ready." -ForegroundColor Green
 }
 
 # Check FFmpeg

@@ -24,9 +24,9 @@ if command -v python3 >/dev/null 2>&1; then
     echo "Creating isolated Python virtual environment (.venv)..."
     python3 -m venv "${TARGET_DIR}/.venv"
   fi
-  echo "Installing/updating kokoro-onnx, soundfile, and edge-tts in plugin .venv..."
-  "${TARGET_DIR}/.venv/bin/python" -m pip install --quiet --upgrade kokoro-onnx soundfile edge-tts
-  echo "[OK] Python .venv + Kokoro-82M (offline) + edge-tts ready."
+  echo "Installing/updating kokoro-onnx, soundfile, edge-tts, and moderngl (GPU video) in plugin .venv..."
+  "${TARGET_DIR}/.venv/bin/python" -m pip install --quiet --upgrade kokoro-onnx soundfile edge-tts moderngl
+  echo "[OK] Python .venv + Kokoro-82M (offline) + edge-tts + moderngl GPU ready."
 else
   echo "[WARN] python3 not found on PATH. Install Python 3.10+ to use narration & export scripts."
 fi
