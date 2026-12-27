@@ -95,6 +95,30 @@ def _server_healthy(port: int) -> bool:
         return False
 
 
+def _trim_silence(samples, sr: int = 24000, threshold_db: float = -42.0, pad_start_ms: int = 30, pad_end_ms: int = 140):
+    """Trim dead leading/trailing silence while keeping natural breath/decay padding."""
+    import numpy as np
+
+    if samples.size < sr // 10:
+        return samples
+    frame_len = max(1, int(sr * 0.025))  # 25ms windows
+    n_frames = samples.size // frame_len
+    if n_frames < 2:
+        return samples
+    framed = samples[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(framed * framed, axis=1) + 1e-12)
+    peak = float(np.max(rms))
+    if peak < 1e-5:
+        return samples
+    thresh = max(10.0 ** (threshold_db / 20.0), peak * 0.015)
+    active = np.where(rms >= thresh)[0]
+    if active.size == 0:
+        return samples
+    start_sample = max(0, int(active[0] * frame_len - sr * (pad_start_ms / 1000.0)))
+    end_sample = min(samples.size, int((active[-1] + 1) * frame_len + sr * (pad_end_ms / 1000.0)))
+    return samples[start_sample:end_sample]
+
+
 class OrpheusLocalSession:
     """Manages llama-server (Vulkan GPU) + SNAC (CPU) lifecycle cleanly so VRAM is freed on exit."""
 
@@ -162,28 +186,41 @@ class OrpheusLocalSession:
         import numpy as np
         import torch
 
-        prompt = f"<custom_token_3>{voice}: {text.strip()}<custom_token_4><custom_token_5>"
-        payload = json.dumps(
-            {
-                "prompt": prompt,
-                "temperature": temperature,
-                "top_p": top_p,
-                "repeat_penalty": repeat_penalty,
-                "n_predict": max_tokens,
-                "stop": ["<custom_token_2>", "<|eot_id|>"],
-            }
-        ).encode("utf-8")
+        clean_text = text.strip()
+        # Scale max_tokens to text length (~84 tokens/sec of audio; generous 2.5x headroom + 400 tokens)
+        est_max = max(500, min(max_tokens, int(len(clean_text) * 14 + 400)))
+        # Official Orpheus 3B turn template: <|eot_id|> closes text turn so model emits <custom_token_2> cleanly
+        prompt = f"<custom_token_3>{voice}: {clean_text}<|eot_id|><custom_token_4><custom_token_5><custom_token_1>"
 
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/completion",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        raw = ""
+        for attempt in range(2):
+            cur_temp = temperature if attempt == 0 else max(0.40, temperature - 0.12)
+            cur_rep = repeat_penalty if attempt == 0 else max(1.15, repeat_penalty + 0.05)
+            payload = json.dumps(
+                {
+                    "prompt": prompt,
+                    "temperature": cur_temp,
+                    "top_p": top_p,
+                    "repeat_penalty": cur_rep,
+                    "n_predict": est_max,
+                    "stop": ["<custom_token_2>", "<|eot_id|>"],
+                }
+            ).encode("utf-8")
 
-        raw = data.get("content", "")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/completion",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            raw = data.get("content", "")
+            # llama-server uses stop_type == "limit" when n_predict is reached without a stop token
+            if data.get("stop_type") != "limit":
+                break
+
         # Filter out control tokens (< 10, e.g. <custom_token_1> start-of-speech) before framing
         token_nums = [int(m.group(1)) for m in CUSTOM_TOKEN_RE.finditer(raw) if int(m.group(1)) >= 10]
         # Convert Orpheus custom_token_N into SNAC 0..4095 codes (7 tokens per frame)
@@ -195,7 +232,7 @@ class OrpheusLocalSession:
 
         n_frames = len(codes) // 7
         if n_frames < 2:
-            raise RuntimeError(f"Orpheus produced too few audio frames ({n_frames}) for text: {text[:60]}")
+            raise RuntimeError(f"Orpheus produced too few audio frames ({n_frames}) for text: {clean_text[:60]}")
 
         l0, l1, l2 = [], [], []
         for f in range(n_frames):
@@ -217,4 +254,5 @@ class OrpheusLocalSession:
             audio = self.snac_model.decode(t_codes)
             samples = audio.squeeze().cpu().numpy().astype(np.float32)
 
+        samples = _trim_silence(samples, sr=24000)
         return samples, 24000
