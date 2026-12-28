@@ -41,17 +41,20 @@ Support all three authoring modes seamlessly:
      "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/gate_ledger.py" "<project_dir>" epXX record script_critic --pass --details "Gate 0 PASS"
      ```
 
-## Step 3 — Language-Independent Batch Generation in Google Flow
-Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scenes**:
-- **Settings (verify via icons/labels in ANY UI language):** Image-only mode (photo icon, NEVER Video), aspect ratio from `story_config.json` (`16:9`), `Nano Banana 3`, `1k`, `×1` (`0` credits).
-- **Master Set Plate & Reference Discipline:**
-  - Attach the matching **Empty Master Set Plate** (`wide`, `medium`, or `reverse_angle`) + ONLY the character & prop anchors needed for that shot via the `+` Assets/Ingredients picker (`Characters` / `Images`).
+## Step 3 — Language-Independent Batch Generation in Google Flow (Hub-and-Spoke, Permanent Storage)
+Delegate to the `browser` subagent (`Model: "flash"`) in batches of **6–8 scenes**, using **language-independent UI actions** (works in English, Hungarian, or any locale):
+- **Target Project (NEVER generate inside `00-LIB`):**
+  - Open the season production project from `story_config.json -> flowWorkspace.productionProject.url` (`STORY | <STORY-SLUG> | S<NN>`, or `S<NN>-EP<MM>` if `projectGranularity == "per_episode"`). If starting a new season without a production URL yet, create and rename it to the canonical title from `flow_workspace.py status` and record its URL via `flow_workspace.py set-production`.
+  - **Settings (verify via icons/labels in ANY UI language):** Image-only mode (photo icon, NEVER Video), aspect ratio from `story_config.json` (`16:9`), `Nano Banana 3`, `1k`, `×1` (`0` credits).
+- **Cross-Project Master Set Plate & Reference Discipline:**
+  - Pull canonical **Characters** (`CHAR_*`), **Props** (`PROP_*`), and Favorited **Master Set Plates** (`PLATE_S<NN>_*`) from **`STORY | <STORY-SLUG> | 00-LIB`** via the **`+` Assets/Ingredients picker → project selector dropdown (`Select project` / localized equivalent) → `STORY | <STORY-SLUG> | 00-LIB`** (switch to the **Characters** or **Images** tab, sort by **Favorites**, or search by `PLATE_` / `CHAR_` / `PROP_`).
+  - Attach the matching **Empty Master Set Plate** (`wide`, `medium`, or `reverse_angle`) + ONLY the character & prop anchors needed for that shot.
   - **Match Plate Framing to Subject Slot:** Never attach a center-slot prop plate (e.g., an empty center jar) when framing a different shelf/room position (e.g., a left-side jar), or Flow will swap the subject into the center slot and invert set geography. Instead, crop/chain from an approved wide or multi-prop shelf frame that preserves the exact left-to-right order.
   - **Avoid Bare Solo-Character + Prop IP Triggers:** When generating a solo character inside a prop, chain from an approved wider/medium scene frame rather than attaching only `[Character] + [Prop]` alone, and prefer natural lowercase phrasing (avoiding ALL-CAPS imperatives or words like `mouthless`).
   - Include `visualStyle.preservationSuffix` and the mood's `colorPalettes` HEX tokens so background architecture, wall props (e.g. calendars, radios), and colors never drift.
-  - **Frame-Chaining:** For consecutive shots on the exact same camera angle (e.g., two dialogue beats in a row), attach the **previous approved scene** as the base image so background pixels stay 100% locked.
+  - **Frame-Chaining:** For consecutive shots on the exact same camera angle (e.g., two dialogue beats in a row), attach the **previous approved scene** from the current season project as the base image so background pixels stay 100% locked.
   - **Edit, Don't Re-Roll:** If a generated card is ~80% right (correct set, props, and colors, but wrong hand or expression), use Google Flow's card edit/modify workflow on that exact image instead of re-rolling from scratch.
-- **2-Retry Cap & Cleanup:** If a card fails with a warning/third-party filter block (`Failed` / `Sikertelen`), immediately delete it via the trash/delete action (`Delete` / `Törlés`). Retry at most **2 times** with wider three-quarter framing and calmer wording. Leave `0` failed cards in the gallery.
+- **2-Retry Cap & Non-Destructive Hygiene:** If a card fails with a warning/third-party filter block (`Failed` / localized equivalent), immediately delete that failed card via the trash/delete action (`Move to trash` / `Delete` / localized equivalent). Retry at most **2 times** with wider three-quarter framing and calmer wording. Leave `0` failed error cards in the gallery, and **NEVER delete approved episode images or completed projects from Google Flow** (optionally organize episodes into `EP<MM>_<Episode-Slug>` Collections inside `S<NN>`).
 - **Browser Sandbox Staging:** If uploading a local frame or Master Set Plate not already in Google Flow's cloud picker, stage a copy at `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` before calling `browser` (remember `uploads/` clears after each subagent turn). Copy all downloaded images from the browser download sandbox into `episodes/epXX/images/scene_01.jpg` .. `scene_NN.jpg`.
 
 ## Step 4 — Deterministic Image Pre-Check + Mandatory Two-Gate Visual QC (Parallel)

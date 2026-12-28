@@ -20,6 +20,7 @@ import re
 import sys
 from pathlib import Path
 
+from flow_workspace import validate_workspace
 from gate_ledger import record_gate
 
 TTS_BAD_PATTERNS = [
@@ -73,6 +74,10 @@ def lint_episode(
 
     errors: list[str] = []
     warnings: list[str] = []
+
+    ws_errors, ws_warnings = validate_workspace(cfg, ep_id=ep_id)
+    errors.extend(ws_errors)
+    warnings.extend(ws_warnings)
 
     mode = (authoring_mode or cfg.get("authoringMode") or "ai").strip().lower()
     is_user_written = mode in ("user_written", "user-written", "user")

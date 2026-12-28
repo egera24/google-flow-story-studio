@@ -19,11 +19,13 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 os.environ["FLOW_STUDIO_SKIP_VENV_REEXEC"] = "1"
 
 import export_video
+import flow_workspace
 import gate_ledger
 import generate_audio
 import lint_prompts
 import orpheus_engine
 import qa_media
+import scaffold_project
 import seedvc_bridge
 
 
@@ -329,6 +331,90 @@ class TestQaMediaAndGateLedger(unittest.TestCase):
         )
         self.assertEqual(len(shots), 3)
         self.assertEqual(voice["scene"], 1)
+
+
+class TestFlowWorkspace(unittest.TestCase):
+    def test_naming_conventions_and_slugs(self) -> None:
+        slug = flow_workspace.make_story_slug("Crumb House!")
+        self.assertEqual(slug, "CRUMB-HOUSE")
+        self.assertEqual(flow_workspace.library_project_title(slug), "STORY | CRUMB-HOUSE | 00-LIB")
+        self.assertEqual(
+            flow_workspace.production_project_title(slug, season=1),
+            "STORY | CRUMB-HOUSE | S01",
+        )
+        self.assertEqual(
+            flow_workspace.production_project_title(slug, season=2),
+            "STORY | CRUMB-HOUSE | S02",
+        )
+        self.assertEqual(
+            flow_workspace.production_project_title(slug, season=1, ep_id="ep03", granularity="per_episode"),
+            "STORY | CRUMB-HOUSE | S01-EP03",
+        )
+        self.assertEqual(flow_workspace.canonical_anchor_name("characters", "Steve_v2"), "CHAR_Steve_v2")
+        self.assertEqual(flow_workspace.canonical_anchor_name("props", "Glass_Jar"), "PROP_Glass_Jar")
+        self.assertEqual(
+            flow_workspace.canonical_anchor_name("locations", "Kitchen_Day_2Jar", season=1),
+            "PLATE_S01_Kitchen_Day_2Jar",
+        )
+
+    def test_scaffold_populates_flow_workspace_for_season_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "sky_pirates_s02"
+            scaffold_project.scaffold_project(root, "Sky Pirates", episodes=3, season=2)
+            cfg = json.loads((root / "story_config.json").read_text(encoding="utf-8"))
+            fw = cfg["flowWorkspace"]
+            self.assertEqual(fw["prefix"], "STORY")
+            self.assertEqual(fw["storySlug"], "SKY-PIRATES")
+            self.assertEqual(fw["season"], 2)
+            self.assertEqual(fw["projectGranularity"], "per_season")
+            self.assertEqual(fw["libraryProject"]["title"], "STORY | SKY-PIRATES | 00-LIB")
+            self.assertEqual(fw["productionProject"]["title"], "STORY | SKY-PIRATES | S02")
+
+    def test_set_library_and_production_reject_identical_project_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scaffold_project.scaffold_project(root, "Crumb House", episodes=1, season=1)
+            lib_url = "https://flow.google.com/project/11111111-2222-3333-4444-555555555555"
+            prod_url = "https://flow.google.com/project/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+            self.assertEqual(flow_workspace.cmd_set_library(root, lib_url, None), 0)
+            # Setting production to the exact same URL as 00-LIB must fail
+            self.assertEqual(flow_workspace.cmd_set_production(root, lib_url, 1, None, None), 1)
+            # Distinct production URL succeeds
+            self.assertEqual(flow_workspace.cmd_set_production(root, prod_url, 1, None, None), 0)
+
+            cfg = json.loads((root / "story_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["flowWorkspace"]["libraryProject"]["url"], lib_url)
+            self.assertEqual(cfg["flowWorkspace"]["productionProject"]["url"], prod_url)
+
+    def test_lint_catches_shared_library_and_production_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ep_dir = root / "episodes" / "ep01"
+            ep_dir.mkdir(parents=True)
+            same_url = "https://flow.google.com/project/11111111-2222-3333-4444-555555555555"
+            cfg = {
+                "projectTitle": "Crumb House",
+                "flowWorkspace": {
+                    "prefix": "STORY",
+                    "storySlug": "CRUMB-HOUSE",
+                    "season": 1,
+                    "projectGranularity": "per_season",
+                    "libraryProject": {"title": "STORY | CRUMB-HOUSE | 00-LIB", "url": same_url},
+                    "productionProject": {"title": "STORY | CRUMB-HOUSE | S01", "url": same_url},
+                },
+                "audio": {"engine": "kokoro", "cast": {"narrator": {"voice": "bm_george"}}},
+            }
+            ep = {
+                "number": 1,
+                "title": "Pilot",
+                "scenes": [{"scene": 1, "speaker": "narrator", "text": "Hello."}],
+            }
+            (root / "story_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (ep_dir / "episode.json").write_text(json.dumps(ep), encoding="utf-8")
+
+            errors, _ = lint_prompts.lint_episode(root, "ep01")
+            self.assertTrue(any("[FLOW-WORKSPACE]" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

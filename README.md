@@ -7,6 +7,7 @@ Works in **any Google Flow UI language** (English, Hungarian, German, etc.) and 
 ---
 
 ## What's Inside
+- **Permanent Hub-and-Spoke Flow Library (`scripts/flow_workspace.py` + `story_config.json -> flowWorkspace`)**: Scales cleanly across many stories, seasons, and episodes without swarming Google Flow or deleting approved images. Every story gets one permanent Anchor Library (`STORY | <STORY-SLUG> | 00-LIB` with `CHAR_*`, `PROP_*`, and Favorited `PLATE_S<NN>_*`) and one permanent Season project (`STORY | <STORY-SLUG> | S<NN>`) that pulls anchors cross-project via Flow's `+` picker (`Select project` / localized equivalent), auto-grouping under A–Z sort in any UI language.
 - **Anchor-Locked Consistency (`story_config.json`)**: Lock canonical **Characters**, **Key Props**, and **Locations** in Google Flow *before* Episode 1 so shapes, outfits, hardware, and room layouts stay consistent.
 - **Four-Gate Cross-Model Story, Visual & Media QC Subagents (`agents/`)** *(strict cross-model routing via `story_config.json -> qualityControl.criticModel` / `criticFallbackModel`, e.g., Neon writes → Helium critiques → Hydrogen fallback)*:
   - `story-critic` *(Gate 0 — Pre-Production)*: Audits Story Bibles and `episode.json` scripts **before** image generation using a behavioral-anchor rubric, `story_state.json` epistemic/world-state checks, character `voiceFingerprint` distinctness, and anti-slop / anti-sterilization guardrails.

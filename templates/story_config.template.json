@@ -3,7 +3,21 @@
   "subtitle": "Season 1",
   "language": "en",
   "authoringMode": "ai",
-  "flowProjectUrl": "https://flow.google.com/project/<YOUR_PROJECT_ID>",
+  "flowProjectUrl": "https://flow.google.com/project/<LIBRARY_PROJECT_ID>",
+  "flowWorkspace": {
+    "prefix": "STORY",
+    "storySlug": "UNTITLED-STORY",
+    "season": 1,
+    "projectGranularity": "per_season",
+    "libraryProject": {
+      "title": "STORY | UNTITLED-STORY | 00-LIB",
+      "url": "https://flow.google.com/project/<LIBRARY_PROJECT_ID>"
+    },
+    "productionProject": {
+      "title": "STORY | UNTITLED-STORY | S01",
+      "url": "https://flow.google.com/project/<SEASON_PROJECT_ID>"
+    }
+  },
   "flowSettings": {
     "mode": "image_only",
     "aspectRatio": "16:9",
@@ -87,7 +101,7 @@
     "characters": [
       {
         "id": "protagonist",
-        "flowName": "Hero_v1",
+        "flowName": "CHAR_Hero_v1",
         "flowCategory": "characters",
         "localImage": "assets/anchors/hero.jpg",
         "silhouetteLock": "Describe exact immutable body shape, clothing, colors, and distinguishing traits here.",
@@ -105,7 +119,7 @@
     "props": [
       {
         "id": "key_prop",
-        "flowName": "Key_Prop",
+        "flowName": "PROP_Key_Prop",
         "flowCategory": "characters",
         "localImage": "assets/anchors/key_prop.jpg",
         "continuityLock": "Describe exact shape, lid/hardware, empty/full state, and surface contact rules here."
@@ -114,7 +128,7 @@
     "locations": [
       {
         "id": "main_set_day",
-        "flowName": "Main_Set_Day",
+        "flowName": "PLATE_S01_Main_Set_Day",
         "flowCategory": "images",
         "localImage": "assets/anchors/set_day.jpg",
         "layoutLock": "Describe exact left-to-right spatial geography and permanent props here."

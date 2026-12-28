@@ -11,16 +11,18 @@ Use this skill whenever the user wants to start a brand-new Google Flow visual s
 If the user hasn't already provided them, ask concisely for:
 1. **Series / Project Title** and short premise (or their own story notes/outline).
 2. **Visual Style** (e.g., early-2000s 2D TV animation, 1990s anime, watercolor storybook, graphic novel) and target scope (if the user doesn't specify an episode count, recommend the **minimum episode count** that serves the premise without filler: e.g., 6–10 episodes for a tight mystery, 12–18 for a multi-location arc, 20–30 only when distinct episodic arcs + world zones justify it).
-3. **Google Flow Project URL** (user creates an empty project at `https://flow.google.com` and pastes the URL).
+3. **Google Flow Projects (Hub-and-Spoke, Permanent Storage):** Either let the `browser` subagent create them automatically or paste existing URLs for:
+   - Permanent Story Anchor Library: `STORY | <STORY-SLUG> | 00-LIB` (reused across all seasons of the story)
+   - Permanent Season Production Project: `STORY | <STORY-SLUG> | S<NN>` (default `per_season`; optional `per_episode` uses `STORY | <STORY-SLUG> | S<NN>-EP<MM>`)
 4. **Authoring Preference:** AI-written scripts, user-written scripts (user provides exact text), or co-written.
 
 ## Step 2 — Scaffold Project Directory
 Locate the bundled `scaffold_project.py` inside this plugin's `scripts/` directory (next to `skills/`):
 ```powershell
-python "<plugin_dir>/scripts/scaffold_project.py" "<project_dir>" --title "<Series Title>" --episodes <N>
+python "<plugin_dir>/scripts/scaffold_project.py" "<project_dir>" --title "<Series Title>" --season 1 --episodes <N>
 ```
 This creates:
-- `story_config.json`
+- `story_config.json` (pre-populated with canonical `flowWorkspace` titles: `STORY | <SLUG> | 00-LIB` and `STORY | <SLUG> | S01`)
 - `season_manifest.json`
 - `story_state.json` (persistent world-state, character knowledge, prop states, and clue ledger)
 - `assets/anchors/`
@@ -42,14 +44,27 @@ This creates:
    - **`audio` & `video`**: Choose an appropriate voice cast and title/accent colors.
 3. **Gate 0 Story Bible Audit (AI/Co-Written Series):** Invoke the **`story-critic`** subagent (using `Model` from `story_config.json -> qualityControl.criticModel`) in **Mode A (Story Bible Audit)** to check for filler episodes, a mandatory foreshadowed finale plot twist, broken clue payoffs, or weak voice contrast before locking anchors. Fix any Blocking defects, then show the Story Bible + `story_config.json` summary to the user for quick confirmation.
 
-## Step 4 — Lock All Canonical Anchors & Empty Master Set Plates (BEFORE Episode 1!)
-Delegate to the `browser` subagent (`Model: "flash"`), using **language-independent UI actions** (Image-only mode icon, `16:9`, `Nano Banana 3`, `1k`, `×1`, `0 credits`):
-1. **Characters & Key Props:** Generate 1 clean isolated anchor image for each **Character** and **Key Prop** in `story_config.json`. Register them permanently in Google Flow's **Characters / Assets** picker (`+` menu → Create Character → Add from project).
-2. **Multi-Angle Empty Master Set Plates (Zero Characters):** For each primary location, generate **3–4 empty, character-free Master Set Plates** derived from the same master establishing shot (so every background prop — calendars, radios, doors, windows — stays locked in exact position):
+## Step 4 — Lock All Canonical Anchors & Empty Master Set Plates in `00-LIB` (BEFORE Episode 1!)
+Delegate to the `browser` subagent (`Model: "flash"`), using **language-independent UI actions** (works in English, Hungarian, or any locale — Image-only mode icon, `16:9`, `Nano Banana 3`, `1k`, `×1`, `0 credits`):
+1. **Create / Rename the Two Hub-and-Spoke Projects (Zero Swarming, Zero Deletion):**
+   - **Permanent Anchor Library (`STORY | <STORY-SLUG> | 00-LIB`):** Create (or rename) the library project and record its URL via:
+     ```powershell
+     python "<plugin_dir>/scripts/flow_workspace.py" "<project_dir>" set-library "<LIBRARY_URL>"
+     ```
+   - **Permanent Season Production Project (`STORY | <STORY-SLUG> | S<NN>`):** Create (or rename) the season project and record its URL via:
+     ```powershell
+     python "<plugin_dir>/scripts/flow_workspace.py" "<project_dir>" set-production "<SEASON_URL>" --season <N>
+     ```
+   - **Hard Invariant:** NEVER generate episode scenes inside `00-LIB`. Keep `00-LIB` strictly for canonical Characters, Key Props, and Master Set Plates (~10–25 items across all seasons).
+2. **Characters & Key Props (inside `00-LIB`):** Generate 1 clean isolated anchor image for each **Character** and **Key Prop** in `story_config.json`. Register them permanently in Google Flow's **Characters** tab (`+` menu → Create Character → Add from project) using consequent ASCII names:
+   - Characters: `CHAR_<Name>` (e.g., `CHAR_Steve_v2`, `CHAR_Crumb`)
+   - Key Props: `PROP_<Name>` (e.g., `PROP_Glass_Jar`)
+3. **Multi-Angle Empty Master Set Plates (inside `00-LIB`, Zero Characters):** For each primary location, generate **3–4 empty, character-free Master Set Plates** derived from the same master establishing shot (so every background prop — calendars, radios, doors, windows — stays locked in exact position):
    - **Wide Establishing (Day & Night):** Full room/shelf showing the complete `leftToRight` blueprint.
    - **Medium Action Plate:** Tighter mid-shot derived from the Wide plate (background props outside the crop stay cleanly off-frame).
    - **Reverse Angle Plate:** Looking *out* from the main shelf/area toward the opposite wall/window (prevents duplicate shelves appearing behind characters!).
-3. Visually inspect every anchor and Master Set Plate via `read_file` to verify zero unwanted traits or duplicate props.
-4. **Browser Sandbox Handoff:** Copy downloaded anchor images from the `browser` subagent's download sandbox into `<project_dir>/assets/anchors/` and record their paths in `story_config.json` (`anchors` and `setMaps.*.masterPlates`). Whenever uploading a local file to Google Flow via `browser`, first stage it under `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` (cleared automatically after each turn).
+   - **Rename & Favorite Every Plate:** Immediately use the card's **Rename** action to name each plate `PLATE_S<NN>_<Location>_<Variant>` (e.g., `PLATE_S01_Kitchen_Day_2Jar`) and mark it **Favorite** (star/heart action) so it floats to the top when sorted by Favorites in the `+` Assets/Ingredients picker.
+4. Visually inspect every anchor and Master Set Plate via `read_file` to verify zero unwanted traits or duplicate props. Delete only failed generation error cards (`Failed` / localized equivalent).
+5. **Browser Sandbox Handoff:** Copy downloaded anchor images from the `browser` subagent's download sandbox into `<project_dir>/assets/anchors/` and record their paths + canonical `flowName`s in `story_config.json` (`anchors` and `setMaps.*.masterPlates`). Whenever uploading a local file to Google Flow via `browser`, first stage it under `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` (cleared automatically after each turn).
 
-Once all anchors are locked and verified, the project is ready for **`flow-episode-producer`**.
+Once all anchors are locked in `00-LIB` and verified, run `python "<plugin_dir>/scripts/flow_workspace.py" "<project_dir>" status` to confirm zero workspace errors — the project is ready for **`flow-episode-producer`**.
