@@ -141,36 +141,13 @@
     "Maintain consistent relative scale between characters, props, and background sets across consecutive frames."
   ],
   "audio": {
-    "engine": "kokoro",
+    "engine": "orpheus",
     "defaultAudioMode": "gentle_music",
-    "voiceShapingNote": "Two mutually exclusive per-character voice-shaping options work on top of Orpheus 3B or Kokoro: (A) Analog tapeSpeed (0.85..1.08, default 1.0) with optional bassGainDb (180 Hz) & trebleGainDb (4500 Hz) for zero-artifact pitch/weight shifting; OR (B) Zero-shot Seed-VC voice cloning via voiceCloneRef ('assets/voice_anchors/<char>.wav', optional voiceCloneSteps: 25; install runtime via scripts/install_seedvc.ps1). Never use deprecated pitchSemitones.",
-    "cast": {
-      "narrator": {
-        "voice": "bm_george",
-        "lang": "en-gb",
-        "speed": 0.96,
-        "sentence_pause": 0.36,
-        "clause_pause": 0.14
-      },
-      "protagonist": {
-        "voice": "am_puck",
-        "lang": "en-us",
-        "speed": 1.06,
-        "sentence_pause": 0.22,
-        "clause_pause": 0.08
-      }
-    },
+    "voiceShapingNote": "Per-character voice casting: leave voiceCloneRef unset to use Orpheus 3B preset voices (dan, zac, leo, leah, tara, jess, mia, zoe) on Vulkan GPU with optional analog tapeSpeed (0.85..1.08); OR design a custom ~10s .wav anchor via scripts/design_voice.py (Qwen3-TTS-1.7B-VoiceDesign) and set voiceCloneRef ('assets/voice_anchors/<char>.wav') to synthesize directly in 1 stage with Chatterbox-Turbo (MIT, 24kHz, native <gasp>/<chuckle>/<sigh>/<laugh>/<groan> tags). Never combine tapeSpeed with voiceCloneRef.",
     "orpheusCast": {
       "narrator": { "voice": "dan", "temperature": 0.55 },
-      "protagonist": { "voice": "zac", "temperature": 0.65, "tapeSpeed": 1.0 }
-    },
-    "edgeCast": {
-      "narrator": { "voice": "en-GB-RyanNeural", "rate": "-4%", "pitch": "-2Hz" },
-      "protagonist": { "voice": "en-US-ChristopherNeural", "rate": "+5%", "pitch": "+3Hz" }
-    },
-    "voice": "en-GB-RyanNeural",
-    "rate": "-3%",
-    "pitch": "-2Hz"
+      "protagonist": { "voice": "zac", "temperature": 0.65 }
+    }
   },
   "video": {
     "width": 1920,

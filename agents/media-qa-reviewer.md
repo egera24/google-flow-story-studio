@@ -18,7 +18,7 @@ When asked to audit an episode's narration (`epXX`):
 3. Evaluate these **4 Atomic Axes**:
    - **Word Accuracy & Pronunciation:** Flag any garbled word, skipped phrase, stutter/loop, or literally spoken emotion tag (e.g., saying the word `"gasp"` instead of gasping).
    - **Voice Consistency:** Verify each recurring character (`narrator`, `steve`, `crumb`, etc.) keeps their consistent voice timbre and pitch across scenes.
-   - **Delivery & Emotion Tags:** Flag robotic monotone reads, jarring mid-sentence pitch jumps, or unnatural emotion-tag glitches.
+   - **Delivery & Emotion Tags:** Flag robotic monotone reads, jarring mid-sentence pitch jumps, awkward ellipsis upward-inflections (e.g., `where...`), or unnatural emotion-tag glitches.
    - **Acoustic Cleanliness:** Flag audible clicks, pops, metallic vocoder phasing, harsh clipping, or unnatural long dead-air gaps.
 
 ---

@@ -154,6 +154,21 @@ def compute_audio_hash(project_dir: Path, ep_id: str) -> str | None:
     if cfg and "audio" in cfg:
         h.update(b"audio_cfg\0")
         h.update(_canonical_json_bytes(cfg.get("audio")))
+        # Also hash binary bytes of any custom voiceCloneRef anchor files so redesigning a voice invalidates stale QA gates
+        cast = (cfg.get("audio") or {}).get("orpheusCast") or {}
+        ref_paths: set[str] = set()
+        if isinstance(cast, dict):
+            for prof in cast.values():
+                if isinstance(prof, dict) and prof.get("voiceCloneRef"):
+                    ref_paths.add(str(prof["voiceCloneRef"]).strip())
+        for rel in sorted(ref_paths):
+            p = Path(rel)
+            if not p.is_absolute():
+                p = (project_dir / p).resolve()
+            if p.exists() and p.is_file():
+                h.update(f"voice_ref:{rel}:{_sha256_file(p)}\n".encode("utf-8"))
+            else:
+                h.update(f"voice_ref:{rel}:MISSING\n".encode("utf-8"))
     for sc in sorted(ep["scenes"], key=lambda s: int(s.get("scene", 0))):
         num = int(sc.get("scene", 0))
         aud_rel = sc.get("audio", f"episodes/{ep_id}/audio/scene_{num:02d}.mp3")

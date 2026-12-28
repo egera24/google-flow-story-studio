@@ -27,6 +27,7 @@ LLAMA_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?p
 DEFAULT_PORT = 5006
 
 CUSTOM_TOKEN_RE = re.compile(r"<custom_token_(\d+)>")
+INTRA_WORD_HYPHEN_RE = re.compile(r"(?<=[A-Za-z])-(?=[A-Za-z])")
 
 
 def ensure_llama_server(orpheus_dir: Path) -> Path:
@@ -173,9 +174,10 @@ def decode_orpheus_token_frames(raw: str) -> tuple[list[int], list[int], list[in
 class OrpheusLocalSession:
     """Manages llama-server (Vulkan GPU) + SNAC (CPU) lifecycle cleanly so VRAM is freed on exit."""
 
-    def __init__(self, models_root: Path, port: int = DEFAULT_PORT):
+    def __init__(self, models_root: Path, port: int = DEFAULT_PORT, allow_reuse: bool = True):
         self.orpheus_dir = models_root / "orpheus"
         self.port = port
+        self.allow_reuse = allow_reuse
         self.proc: subprocess.Popen | None = None
         self.snac_model = None
 
@@ -189,9 +191,10 @@ class OrpheusLocalSession:
 
         self.snac_model = SNAC.from_pretrained("hubertsiuzdak/snac_24khz").eval().to("cpu")
 
-        if not _is_orpheus_server(self.port):
+        reuse_existing = self.allow_reuse and _is_orpheus_server(self.port)
+        if not reuse_existing:
             if _server_healthy(self.port):
-                # Another unrelated service is listening on self.port; pick a clean ephemeral port
+                # Another service (or external server when we need strict VRAM release) holds self.port
                 self.port = _find_free_port()
             server_exe = ensure_llama_server(self.orpheus_dir)
             gguf_path = ensure_orpheus_gguf(self.orpheus_dir)
@@ -240,7 +243,7 @@ class OrpheusLocalSession:
         import numpy as np
         import torch
 
-        clean_text = text.strip()
+        clean_text = INTRA_WORD_HYPHEN_RE.sub(" ", text.strip())
         # Scale max_tokens to text length (~84 tokens/sec of audio; generous 2.5x headroom + 400 tokens)
         est_max = max(500, min(max_tokens, int(len(clean_text) * 14 + 400)))
         # Official Orpheus 3B turn template: <|eot_id|> closes text turn so model emits <custom_token_2> cleanly

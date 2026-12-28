@@ -67,4 +67,19 @@ Delegate to the `browser` subagent (`Model: "flash"`), using **language-independ
 4. Visually inspect every anchor and Master Set Plate via `read_file` to verify zero unwanted traits or duplicate props. Delete only failed generation error cards (`Failed` / localized equivalent).
 5. **Browser Sandbox Handoff:** Copy downloaded anchor images from the `browser` subagent's download sandbox into `<project_dir>/assets/anchors/` and record their paths + canonical `flowName`s in `story_config.json` (`anchors` and `setMaps.*.masterPlates`). Whenever uploading a local file to Google Flow via `browser`, first stage it under `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` (cleared automatically after each turn).
 
-Once all anchors are locked in `00-LIB` and verified, run `python "<plugin_dir>/scripts/flow_workspace.py" "<project_dir>" status` to confirm zero workspace errors — the project is ready for **`flow-episode-producer`**.
+## Step 4B — Voice Casting: Default Orpheus Presets vs. Custom Voice Anchors (User Choice!)
+Ask the user **per speaking character** whether they want:
+- **Option 1 — Default Orpheus 3B Preset Voice** (`dan`, `zac`, `leo`, `leah`, `tara`, `jess`, `mia`, `zoe` — fast Vulkan GPU, native `<gasp>`/`<chuckle>`/`<sigh>`/`<laugh>` tags, zero extra setup), **OR**
+- **Option 2 — Brand-New Custom Voice Anchor** (designed once with `Qwen3-TTS-1.7B-VoiceDesign` and spoken consistently across every episode by **Chatterbox-Turbo** in 1 stage with native inline emotion tags):
+  1. Generate 2 candidate ~10s `.wav` anchors on GPU:
+     ```powershell
+     python "<plugin_dir>/scripts/design_voice.py" "<project_dir>" --character <char> --instruction "<voice description>" --text "<~30-word sample line>" --variants 2
+     ```
+  2. Present the clickable candidate `.wav` links so the user can audition them.
+  3. Lock the winning anchor permanently into `assets/voice_anchors/<char>.wav` and `story_config.json -> audio.orpheusCast.<char>.voiceCloneRef`:
+     ```powershell
+     python "<plugin_dir>/scripts/design_voice.py" "<project_dir>" --character <char> --select assets/voice_anchors/candidates/<char>_v1.wav
+     ```
+  4. *(Anytime later, the user can ask to redesign a character's voice or revert to an Orpheus preset via `--use-default`.)*
+
+Once all visual and voice anchors are locked and verified, run `python "<plugin_dir>/scripts/flow_workspace.py" "<project_dir>" status` to confirm zero workspace errors — the project is ready for **`flow-episode-producer`**.

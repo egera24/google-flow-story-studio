@@ -52,6 +52,8 @@ VALID_VOICE_CLONE_EXTS = {".wav", ".mp3", ".flac"}
 TAPE_SPEED_MIN = 0.85
 TAPE_SPEED_MAX = 1.08
 EMOTION_TAG_RE = re.compile(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", re.IGNORECASE)
+ANY_ANGLE_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9 _-]{1,24})>")
+ELLIPSIS_RE = re.compile(r"\.\.\.|…")
 
 
 def lint_episode(
@@ -99,15 +101,10 @@ def lint_episode(
     min_dialogue_ratio = float(qc_cfg.get("minDialogueRatio", 0.40))
     has_multi_cast = len(cfg.get("anchors", {}).get("characters", [])) >= 2
 
-    # Audio cast & non-verbal character validation
+    # Audio cast & non-verbal character validation (Orpheus 3B + Chatterbox-Turbo)
     audio_cfg = cfg.get("audio", {})
-    audio_engine = str(audio_cfg.get("engine", "kokoro")).strip().lower()
-    if audio_engine == "orpheus":
-        active_cast_dict = audio_cfg.get("orpheusCast", {})
-    elif audio_engine == "kokoro":
-        active_cast_dict = audio_cfg.get("cast", {})
-    else:
-        active_cast_dict = audio_cfg.get("edgeCast", {})
+    audio_engine = str(audio_cfg.get("engine", "orpheus")).strip().lower()
+    active_cast_dict = audio_cfg.get("orpheusCast", {})
     active_cast = {k.lower() for k in active_cast_dict.keys()}
 
     # Anti-robotic voice-shaping guardrails on active TTS cast
@@ -149,7 +146,7 @@ def lint_episode(
             if has_non_default_tape:
                 errors.append(
                     f"Config [AUDIO-CAST]: speaker '{spk_name}' sets both tapeSpeed and voiceCloneRef "
-                    "(mutually exclusive — choose either analog tapeSpeed or Seed-VC voiceCloneRef)"
+                    "(mutually exclusive — choose either analog tapeSpeed or Chatterbox-Turbo voiceCloneRef)"
                 )
             ref_path = Path(clone_ref_raw)
             if not ref_path.is_absolute():
@@ -164,6 +161,18 @@ def lint_episode(
                     f"Config [AUDIO-CAST]: speaker '{spk_name}' voiceCloneRef '{clone_ref_raw}' "
                     f"is missing on disk ({ref_path})"
                 )
+            elif ref_path.suffix.lower() == ".wav":
+                try:
+                    import wave
+                    with wave.open(str(ref_path), "rb") as wf:
+                        dur_s = wf.getnframes() / float(max(wf.getframerate(), 1))
+                    if dur_s < 4.0 or dur_s > 20.0:
+                        warnings.append(
+                            f"Config [AUDIO-CAST]: speaker '{spk_name}' voiceCloneRef '{clone_ref_raw}' is "
+                            f"{dur_s:.1f}s (recommended 5-12s for optimal Chatterbox-Turbo cloning)"
+                        )
+                except Exception:
+                    pass
 
     # Collect configured anchor IDs, promptAliases, and non-verbal characters
     known_anchors: set[str] = set()
@@ -229,12 +238,17 @@ def lint_episode(
         anchors = sc.get("anchors", None)
 
         # 1. TTS Pronunciation Checks on actual spoken text (speechText if present, else text)
-        if audio_engine != "orpheus" and EMOTION_TAG_RE.search(speech_text):
-            warnings.append(
-                f"Scene {num:02d} [TTS-TAG]: inline Orpheus emotion tag found while audio.engine='{audio_engine}' "
-                f"(will be stripped automatically by generate_audio.py)"
-            )
         clean_tts_text = EMOTION_TAG_RE.sub("", speech_text)
+        for m in ANY_ANGLE_TAG_RE.finditer(clean_tts_text):
+            warnings.append(
+                f"Scene {num:02d} [TTS-TAG]: unsupported angle-bracket tag '<{m.group(1)}>' "
+                "(supported: <gasp>, <sigh>, <chuckle>, <laugh>, <groan>, <sniffle>, <cough>, <yawn>)"
+            )
+        if ELLIPSIS_RE.search(clean_tts_text):
+            warnings.append(
+                f"Scene {num:02d} [TTS-ELLIPSIS]: ellipsis ('...') in spoken text can trigger awkward upward "
+                "inflection in Orpheus (prefer a crisp comma, period, or question mark in speechText)"
+            )
         for pat, reason in TTS_BAD_PATTERNS:
             for m in pat.finditer(clean_tts_text):
                 token = m.group(0)

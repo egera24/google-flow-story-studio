@@ -34,6 +34,7 @@ def scaffold_project(
 
     target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / "assets" / "anchors").mkdir(parents=True, exist_ok=True)
+    (target_dir / "assets" / "voice_anchors").mkdir(parents=True, exist_ok=True)
     (target_dir / "exports").mkdir(parents=True, exist_ok=True)
 
     for i in range(1, episodes + 1):
