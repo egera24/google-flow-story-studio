@@ -47,6 +47,9 @@ DEFAULT_SLOP_PHRASES = [
 
 
 VALID_CAMERAS = {"zoom-in", "zoom-out", "pan-left", "pan-right", "static", "shake"}
+VALID_VOICE_CLONE_EXTS = {".wav", ".mp3", ".flac"}
+TAPE_SPEED_MIN = 0.85
+TAPE_SPEED_MAX = 1.08
 EMOTION_TAG_RE = re.compile(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", re.IGNORECASE)
 
 
@@ -95,11 +98,67 @@ def lint_episode(
     audio_cfg = cfg.get("audio", {})
     audio_engine = str(audio_cfg.get("engine", "kokoro")).strip().lower()
     if audio_engine == "orpheus":
-        active_cast = {k.lower() for k in audio_cfg.get("orpheusCast", {}).keys()}
+        active_cast_dict = audio_cfg.get("orpheusCast", {})
     elif audio_engine == "kokoro":
-        active_cast = {k.lower() for k in audio_cfg.get("cast", {}).keys()}
+        active_cast_dict = audio_cfg.get("cast", {})
     else:
-        active_cast = {k.lower() for k in audio_cfg.get("edgeCast", {}).keys()}
+        active_cast_dict = audio_cfg.get("edgeCast", {})
+    active_cast = {k.lower() for k in active_cast_dict.keys()}
+
+    # Anti-robotic voice-shaping guardrails on active TTS cast
+    for spk_name, prof in active_cast_dict.items():
+        if not isinstance(prof, dict):
+            continue
+        pitch_raw = prof.get("pitchSemitones")
+        if pitch_raw is not None:
+            try:
+                pitch_st = float(pitch_raw)
+            except (TypeError, ValueError):
+                pitch_st = 1.0
+            if abs(pitch_st) > 1e-3:
+                errors.append(
+                    f"Config [AUDIO-CAST]: speaker '{spk_name}' sets deprecated pitchSemitones={pitch_raw} "
+                    "(rubberband causes metallic phase-vocoder artifacts; use analog tapeSpeed 0.85..1.08 or voiceCloneRef instead)"
+                )
+
+        has_non_default_tape = False
+        if prof.get("tapeSpeed") is not None:
+            try:
+                tape_speed = float(prof.get("tapeSpeed"))
+            except (TypeError, ValueError):
+                errors.append(
+                    f"Config [AUDIO-CAST]: speaker '{spk_name}' has invalid tapeSpeed={prof.get('tapeSpeed')!r} "
+                    f"(must be a float in {TAPE_SPEED_MIN}..{TAPE_SPEED_MAX})"
+                )
+            else:
+                if not (TAPE_SPEED_MIN <= tape_speed <= TAPE_SPEED_MAX):
+                    errors.append(
+                        f"Config [AUDIO-CAST]: speaker '{spk_name}' sets tapeSpeed={tape_speed} outside "
+                        f"allowed range {TAPE_SPEED_MIN}..{TAPE_SPEED_MAX}"
+                    )
+                if abs(tape_speed - 1.0) > 1e-3:
+                    has_non_default_tape = True
+
+        clone_ref_raw = str(prof.get("voiceCloneRef", "") or "").strip()
+        if clone_ref_raw:
+            if has_non_default_tape:
+                errors.append(
+                    f"Config [AUDIO-CAST]: speaker '{spk_name}' sets both tapeSpeed and voiceCloneRef "
+                    "(mutually exclusive — choose either analog tapeSpeed or Seed-VC voiceCloneRef)"
+                )
+            ref_path = Path(clone_ref_raw)
+            if not ref_path.is_absolute():
+                ref_path = (project_dir / ref_path).resolve()
+            if ref_path.suffix.lower() not in VALID_VOICE_CLONE_EXTS:
+                errors.append(
+                    f"Config [AUDIO-CAST]: speaker '{spk_name}' voiceCloneRef '{clone_ref_raw}' "
+                    "must point to a .wav, .mp3, or .flac audio file"
+                )
+            elif not ref_path.is_file():
+                errors.append(
+                    f"Config [AUDIO-CAST]: speaker '{spk_name}' voiceCloneRef '{clone_ref_raw}' "
+                    f"is missing on disk ({ref_path})"
+                )
 
     # Collect configured anchor IDs, promptAliases, and non-verbal characters
     known_anchors: set[str] = set()

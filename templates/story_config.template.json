@@ -129,6 +129,7 @@
   "audio": {
     "engine": "kokoro",
     "defaultAudioMode": "gentle_music",
+    "voiceShapingNote": "Two mutually exclusive per-character voice-shaping options work on top of Orpheus 3B or Kokoro: (A) Analog tapeSpeed (0.85..1.08, default 1.0) with optional bassGainDb (180 Hz) & trebleGainDb (4500 Hz) for zero-artifact pitch/weight shifting; OR (B) Zero-shot Seed-VC voice cloning via voiceCloneRef ('assets/voice_anchors/<char>.wav', optional voiceCloneSteps: 25; install runtime via scripts/install_seedvc.ps1). Never use deprecated pitchSemitones.",
     "cast": {
       "narrator": {
         "voice": "bm_george",
@@ -147,7 +148,7 @@
     },
     "orpheusCast": {
       "narrator": { "voice": "dan", "temperature": 0.55 },
-      "protagonist": { "voice": "zac", "temperature": 0.65 }
+      "protagonist": { "voice": "zac", "temperature": 0.65, "tapeSpeed": 1.0 }
     },
     "edgeCast": {
       "narrator": { "voice": "en-GB-RyanNeural", "rate": "-4%", "pitch": "-2Hz" },

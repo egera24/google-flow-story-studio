@@ -19,7 +19,7 @@ When asked to audit a new series before Episode 1:
 2. Audit against these **Behavioral Anchors**:
    - **Episode Sizing & Anti-Filler:** Does every planned episode carry a distinct mini-arc (Goal → Escalation → Turn → Cliffhanger)? Flag any episode that reads like padding or repeats the previous episode's beat. Recommend merging or cutting episodes if the story naturally fits fewer.
    - **Mandatory Finale Plot Twist & Clue/Payoff Integrity:** Does the Story Bible define a genuine **finale plot twist** in the final episode (a reveal or reversal that reframes earlier events, motives, or stakes)? Does that twist have **at least 2–3 planted clues** earlier in the season (`clueLedger`), and does every planted clue have a planned payoff? **FAIL (`REVISE`)** if the finale has no true plot twist or if the twist is unforeshadowed.
-   - **Character Voice Contrast:** Do main characters have distinct `voiceFingerprint` cadences, `neverSays` constraints, and contrasting flaws/wants — or do they feel interchangeable?
+   - **Character Voice Contrast & Appearance-Matched Casting:** Do main characters have distinct `voiceFingerprint` cadences, `neverSays` constraints, and contrasting flaws/wants — AND do their TTS voice profiles in `story_config.json` (`audio.cast` / `orpheusCast`) plausibly match each character's **sex, age, and physical stature** (using native voice selection, Kokoro voice blending like `am_onyx:0.65,am_santa:0.35`, artifact-free analog `tapeSpeed` in `0.85..1.08` with optional `bassGainDb`/`trebleGainDb`, OR optional zero-shot Seed-VC `voiceCloneRef` — mutually exclusive with non-1.0 `tapeSpeed`; NEVER use deprecated `rubberband` `pitchSemitones`, which causes robotic phase-vocoder sheen)?
    - **Act Escalation:** Do stakes genuinely escalate across Acts instead of resetting to status quo?
 
 ---
@@ -40,11 +40,14 @@ When asked to audit an episode (`epXX`):
    3. **Character Voice Distinctness (Anti-Homogenization):**
       - *FAIL* if two characters' dialogue lines could be swapped without a viewer noticing, or if a character violates their `voiceFingerprint` (`cadence` / `neverSays`).
       - *FAIL* if the script is a narrator-heavy summary when characters could be arguing, panicking, or scheming directly (target ~50–60% dialogue when multiple characters are active).
-   4. **Show, Don't Tell & Anti-Slop:**
-      - *FAIL* if narration redundantly describes what the visual prompt already shows (e.g., *"Steve looked terrified as he pressed his hands against the glass"* over an image of Steve doing exactly that) instead of carrying subtext, sensory detail, or inner thought.
+   4. **Human Storytelling, Show-Don't-Tell & Anti-Spec-Sheet:**
+      - *FAIL* if narration reads like an AI spec-sheet or image caption (listing visual details the viewer already sees on screen instead of carrying subtext, mood, sound, irony, or emotional story flow).
+      - *FAIL* on **Cross-Scene Visual-Trait Repetition** — describing the same recurring character/set visual trait (e.g., glasses, scarf, head chip, garland) more than once in an episode unless it actively changes or drives a plot turn.
+      - *FAIL* on **AI-Telegraph Staccato Cadence** — stringing together monotonous 3–5 word bullet-fragment sentences (*"The lights died. The radio stopped. Shadows grew."*) instead of varied, natural, read-aloud human storytelling rhythm.
       - *FAIL* if stock AI clichés appear (*"a weight settled", "something shifted", "testament to", "little did he know", "tapestry", "sent shivers down"*).
-   5. **Single-Frame Visualizability:**
+   5. **Single-Frame Visualizability & Character Entrance Choreography:**
       - *FAIL* if a scene relies on unstageable abstract monologue or confusing "invisible first-person POV" where the speaking/active character isn't clearly stageable in a single still frame.
+      - *FAIL* if a newly introduced major character suddenly teleports into foreground action without an emergence/entrance beat bridging the previous frame.
 
 ---
 

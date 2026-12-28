@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import wave
 from pathlib import Path
 
 from lint_prompts import lint_episode
@@ -82,13 +83,86 @@ def resolve_kokoro_voice(kokoro_obj, voice_spec: str):
     return blended / max(total_w, 1e-6)
 
 
-def wav_to_mp3(wav_path: Path, mp3_path: Path) -> None:
+TAPE_SPEED_MIN = 0.85
+TAPE_SPEED_MAX = 1.08
+
+
+def _read_wav_sample_rate(wav_path: Path) -> int:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            return int(wf.getframerate())
+    except wave.Error:
+        import soundfile as sf
+        return int(sf.info(str(wav_path)).samplerate)
+
+
+def _apply_optional_voice_clone(
+    wav_tmp: Path,
+    prof: dict | None,
+    project_dir: Path | None,
+    tmp_dir: Path,
+    scene_num: int,
+) -> tuple[Path, str | None]:
+    if not prof:
+        return wav_tmp, None
+    ref_raw = str(prof.get("voiceCloneRef", "") or "").strip()
+    if not ref_raw:
+        return wav_tmp, None
+
+    ref_path = Path(ref_raw)
+    if not ref_path.is_absolute():
+        if project_dir is None:
+            raise ValueError(f"Cannot resolve relative voiceCloneRef '{ref_raw}' without project_dir")
+        ref_path = (project_dir / ref_path).resolve()
+
+    steps = int(prof.get("voiceCloneSteps", 25) or 25)
+    f0_cond = bool(prof.get("voiceCloneF0", False))
+
+    from seedvc_bridge import convert_voice
+
+    cloned_wav = tmp_dir / f"scene_{scene_num:02d}_seedvc.wav"
+    convert_voice(wav_tmp, ref_path, cloned_wav, diffusion_steps=steps, f0_condition=f0_cond)
+    return cloned_wav, f"seedvc:{ref_path.name}@{steps}"
+
+
+def wav_to_mp3(
+    wav_path: Path,
+    mp3_path: Path,
+    prof: dict | None = None,
+    source_engine: str = "kokoro",
+) -> None:
+    _ = source_engine
+    af_filters: list[str] = []
+    if prof:
+        if prof.get("pitchSemitones") is not None and abs(float(prof.get("pitchSemitones") or 0.0)) > 1e-3:
+            print(
+                "  [AUDIO-GUARD] Ignoring deprecated pitchSemitones (rubberband removed due to robotic artifacts); "
+                "use analog tapeSpeed (0.85..1.08) or voiceCloneRef instead."
+            )
+        raw_tape = prof.get("tapeSpeed", 1.0)
+        tape_speed = float(1.0 if raw_tape is None else raw_tape)
+        if not (TAPE_SPEED_MIN <= tape_speed <= TAPE_SPEED_MAX):
+            raise ValueError(
+                f"tapeSpeed={tape_speed} is outside allowed range {TAPE_SPEED_MIN}..{TAPE_SPEED_MAX}"
+            )
+        if abs(tape_speed - 1.0) > 1e-3:
+            input_sr = _read_wav_sample_rate(wav_path)
+            target_sr = int(round(input_sr * tape_speed))
+            af_filters.append(f"asetrate={target_sr},aresample=48000")
+        bass_db = float(prof.get("bassGainDb", 0.0) or 0.0)
+        if abs(bass_db) > 1e-3:
+            af_filters.append(f"bass=g={bass_db:.2f}:f=180")
+        treble_db = float(prof.get("trebleGainDb", 0.0) or 0.0)
+        if abs(treble_db) > 1e-3:
+            af_filters.append(f"treble=g={treble_db:.2f}:f=4500")
+
+    cmd = ["ffmpeg", "-y", "-i", str(wav_path)]
+    if af_filters:
+        cmd += ["-af", ",".join(af_filters)]
+    cmd += ["-ar", "48000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "192k", str(mp3_path)]
+
     proc = subprocess.run(
-        [
-            "ffmpeg", "-y", "-i", str(wav_path),
-            "-ar", "48000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "192k",
-            str(mp3_path),
-        ],
+        cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -103,13 +177,16 @@ def generate_orpheus(
     audio_cfg: dict,
     force: bool,
     only_scenes: set[int] | None,
+    project_dir: Path | None = None,
 ) -> tuple[int, list[int]]:
     import soundfile as sf
     from orpheus_engine import OrpheusLocalSession
 
     plugin_dir = Path(__file__).resolve().parent.parent
     cast = audio_cfg.get("orpheusCast", {})
+    kokoro_cast = audio_cfg.get("cast", {})
     default_prof = cast.get("narrator", {"voice": "dan", "temperature": 0.55})
+    kokoro_obj = None
 
     ok_count = 0
     failed: list[int] = []
@@ -127,6 +204,42 @@ def generate_orpheus(
 
             speaker = str(sc.get("speaker", "narrator")).lower()
             prof = cast.get(speaker, default_prof)
+            char_engine = str(prof.get("engine", "orpheus")).lower()
+
+            if char_engine == "kokoro":
+                try:
+                    if kokoro_obj is None:
+                        from kokoro_onnx import Kokoro
+                        model_path, voices_path = ensure_kokoro_models(plugin_dir / ".models" / "kokoro")
+                        kokoro_obj = Kokoro(str(model_path), str(voices_path))
+                    k_prof = {**kokoro_cast.get(speaker, {}), **prof}
+                    voice_spec = k_prof.get("voice", "am_onyx")
+                    speed = float(k_prof.get("speed", 0.90))
+                    lang = k_prof.get("lang", "en-us")
+                    s_pause = float(k_prof.get("sentence_pause", 0.34))
+                    c_pause = float(k_prof.get("clause_pause", 0.14))
+                    voice_val = resolve_kokoro_voice(kokoro_obj, voice_spec)
+                    spoken = _strip_emotion_tags(sc.get("speechText") or sc.get("text", ""))
+                    samples, sr = kokoro_obj.create(
+                        spoken,
+                        voice=voice_val,
+                        speed=speed,
+                        lang=lang,
+                        sentence_pause=s_pause,
+                        clause_pause=c_pause,
+                    )
+                    wav_tmp = tmp / f"scene_{num:02d}.wav"
+                    sf.write(str(wav_tmp), samples, sr)
+                    wav_final, clone_tag = _apply_optional_voice_clone(wav_tmp, k_prof, project_dir, tmp, num)
+                    wav_to_mp3(wav_final, out_path, k_prof, source_engine="kokoro")
+                    extra = f", {clone_tag}" if clone_tag else (f", tapeSpeed={k_prof['tapeSpeed']}" if k_prof.get("tapeSpeed") not in (None, 1, 1.0) else "")
+                    print(f"  [OK] {out_path.name} ({speaker} -> kokoro:{voice_spec}, speed={speed}{extra})")
+                    ok_count += 1
+                except Exception as exc:
+                    print(f"  [FAIL] {out_path.name} ({type(exc).__name__}: {exc})")
+                    failed.append(num)
+                continue
+
             voice = prof.get("voice", default_prof.get("voice", "dan"))
             temp = float(prof.get("temperature", 0.6))
             spoken = (sc.get("speechText") or sc.get("text", "")).strip()
@@ -135,8 +248,10 @@ def generate_orpheus(
                 samples, sr = session.synthesize(spoken, voice=voice, temperature=temp)
                 wav_tmp = tmp / f"scene_{num:02d}.wav"
                 sf.write(str(wav_tmp), samples, sr)
-                wav_to_mp3(wav_tmp, out_path)
-                print(f"  [OK] {out_path.name} ({speaker} -> orpheus:{voice}, temp={temp})")
+                wav_final, clone_tag = _apply_optional_voice_clone(wav_tmp, prof, project_dir, tmp, num)
+                wav_to_mp3(wav_final, out_path, prof, source_engine="orpheus")
+                extra = f", {clone_tag}" if clone_tag else (f", tapeSpeed={prof['tapeSpeed']}" if prof.get("tapeSpeed") not in (None, 1, 1.0) else "")
+                print(f"  [OK] {out_path.name} ({speaker} -> orpheus:{voice}, temp={temp}{extra})")
                 ok_count += 1
             except Exception as exc:
                 print(f"  [FAIL] {out_path.name} ({type(exc).__name__}: {exc})")
@@ -150,6 +265,7 @@ def generate_kokoro(
     audio_cfg: dict,
     force: bool,
     only_scenes: set[int] | None,
+    project_dir: Path | None = None,
 ) -> tuple[int, list[int]]:
     import soundfile as sf
     from kokoro_onnx import Kokoro
@@ -205,8 +321,10 @@ def generate_kokoro(
                 )
                 wav_tmp = tmp / f"scene_{num:02d}.wav"
                 sf.write(str(wav_tmp), samples, sr)
-                wav_to_mp3(wav_tmp, out_path)
-                print(f"  [OK] {out_path.name} ({speaker} -> {voice_spec}, speed={speed})")
+                wav_final, clone_tag = _apply_optional_voice_clone(wav_tmp, prof, project_dir, tmp, num)
+                wav_to_mp3(wav_final, out_path, prof, source_engine="kokoro")
+                extra = f", {clone_tag}" if clone_tag else (f", tapeSpeed={prof['tapeSpeed']}" if prof.get("tapeSpeed") not in (None, 1, 1.0) else "")
+                print(f"  [OK] {out_path.name} ({speaker} -> {voice_spec}, speed={speed}{extra})")
                 ok_count += 1
             except Exception as exc:
                 print(f"  [FAIL] {out_path.name} ({type(exc).__name__}: {exc})")
@@ -303,9 +421,9 @@ def generate_episode_audio(
     print(f"Generating multi-character narration [engine={engine}] for {ep_id} ({len(scenes)} scenes)...")
 
     if engine == "orpheus":
-        ok_count, failed = generate_orpheus(scenes, audio_dir, audio_cfg, force, only_scenes)
+        ok_count, failed = generate_orpheus(scenes, audio_dir, audio_cfg, force, only_scenes, project_dir=project_dir)
     elif engine == "kokoro":
-        ok_count, failed = generate_kokoro(scenes, audio_dir, audio_cfg, force, only_scenes)
+        ok_count, failed = generate_kokoro(scenes, audio_dir, audio_cfg, force, only_scenes, project_dir=project_dir)
     else:
         ok_count, failed = asyncio.run(generate_edge(scenes, audio_dir, audio_cfg, force, only_scenes))
 

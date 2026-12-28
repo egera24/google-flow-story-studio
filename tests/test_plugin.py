@@ -24,6 +24,7 @@ import generate_audio
 import lint_prompts
 import orpheus_engine
 import qa_media
+import seedvc_bridge
 
 
 class TestSubtitleWrapping(unittest.TestCase):
@@ -132,6 +133,103 @@ class TestAudioAndLint(unittest.TestCase):
             # User-written mode suppresses AI-slop/pacing nags
             _, uw_warnings = lint_prompts.lint_episode(root, "ep01", authoring_mode="user_written")
             self.assertFalse(any("[AI-SLOP]" in w for w in uw_warnings))
+
+    def test_lint_audio_cast_voice_shaping_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ep_dir = root / "episodes" / "ep01"
+            ep_dir.mkdir(parents=True)
+            voice_dir = root / "assets" / "voice_anchors"
+            voice_dir.mkdir(parents=True)
+            valid_ref = voice_dir / "hero.wav"
+            valid_ref.write_bytes(b"RIFF0000WAVEfmt ")
+
+            ep = {
+                "number": 1,
+                "title": "Pilot",
+                "scenes": [
+                    {
+                        "scene": 1,
+                        "speaker": "narrator",
+                        "camera": "static",
+                        "text": "Hello world.",
+                    }
+                ],
+            }
+            (ep_dir / "episode.json").write_text(json.dumps(ep), encoding="utf-8")
+
+            def run_lint_with_cast(orpheus_cast: dict) -> list[str]:
+                cfg = {
+                    "projectTitle": "Test Show",
+                    "audio": {"engine": "orpheus", "orpheusCast": orpheus_cast},
+                }
+                (root / "story_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                errs, _ = lint_prompts.lint_episode(root, "ep01")
+                return [e for e in errs if "[AUDIO-CAST]" in e]
+
+            # 1. Valid analog tapeSpeed & valid voiceCloneRef on separate characters -> 0 errors
+            errs = run_lint_with_cast(
+                {
+                    "narrator": {"voice": "dan", "temperature": 0.55},
+                    "elder": {"voice": "leo", "tapeSpeed": 0.90, "bassGainDb": 3.0, "trebleGainDb": -1.5},
+                    "hero": {"voice": "zac", "voiceCloneRef": "assets/voice_anchors/hero.wav", "voiceCloneSteps": 25},
+                }
+            )
+            self.assertEqual(errs, [])
+
+            # 2. Deprecated pitchSemitones is always rejected
+            errs = run_lint_with_cast(
+                {
+                    "narrator": {"voice": "dan"},
+                    "elder": {"voice": "leo", "pitchSemitones": -1.5},
+                }
+            )
+            self.assertTrue(any("pitchSemitones" in e for e in errs), errs)
+
+            # 3. tapeSpeed outside 0.85..1.08 is rejected (both too low and too high)
+            errs_low = run_lint_with_cast(
+                {"narrator": {"voice": "dan"}, "elder": {"voice": "leo", "tapeSpeed": 0.80}}
+            )
+            self.assertTrue(any("tapeSpeed" in e for e in errs_low), errs_low)
+
+            errs_high = run_lint_with_cast(
+                {"narrator": {"voice": "dan"}, "elder": {"voice": "leo", "tapeSpeed": 1.12}}
+            )
+            self.assertTrue(any("tapeSpeed" in e for e in errs_high), errs_high)
+
+            # 4. Non-1.0 tapeSpeed + voiceCloneRef on same speaker is mutually exclusive
+            errs_both = run_lint_with_cast(
+                {
+                    "narrator": {"voice": "dan"},
+                    "hero": {
+                        "voice": "zac",
+                        "tapeSpeed": 0.92,
+                        "voiceCloneRef": "assets/voice_anchors/hero.wav",
+                    },
+                }
+            )
+            self.assertTrue(any("mutually exclusive" in e for e in errs_both), errs_both)
+
+            # 5. Missing voiceCloneRef path on disk is caught
+            errs_missing = run_lint_with_cast(
+                {
+                    "narrator": {"voice": "dan"},
+                    "ghost": {"voice": "leo", "voiceCloneRef": "assets/voice_anchors/missing.wav"},
+                }
+            )
+            self.assertTrue(any("missing on disk" in e for e in errs_missing), errs_missing)
+
+    def test_seedvc_bridge_raises_actionable_message_when_not_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_plugin = Path(td)
+            src = fake_plugin / "in.wav"
+            ref = fake_plugin / "ref.wav"
+            out = fake_plugin / "out.wav"
+            src.write_bytes(b"in")
+            ref.write_bytes(b"ref")
+            with self.assertRaises(RuntimeError) as ctx:
+                seedvc_bridge.convert_voice(src, ref, out, plugin_dir=fake_plugin)
+            self.assertIn("install_seedvc.ps1", str(ctx.exception))
 
 
 class TestQaMediaAndGateLedger(unittest.TestCase):
