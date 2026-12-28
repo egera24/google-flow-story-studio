@@ -91,11 +91,11 @@ def wav_to_mp3(
         if abs(treble_db) > 1e-3:
             af_filters.append(f"treble=g={treble_db:.2f}:f=4500")
 
-    tmp_mp3 = mp3_path.with_suffix(".mp3.tmp")
+    tmp_mp3 = mp3_path.with_name(f".{mp3_path.stem}.tmp.mp3")
     cmd = ["ffmpeg", "-y", "-i", str(wav_path)]
     if af_filters:
         cmd += ["-af", ",".join(af_filters)]
-    cmd += ["-ar", "48000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_mp3)]
+    cmd += ["-f", "mp3", "-ar", "48000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_mp3)]
 
     proc = subprocess.run(
         cmd,
