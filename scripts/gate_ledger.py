@@ -1,9 +1,16 @@
 """
-Google Flow Story Studio — Fail-Closed Content-Hash Gate Ledger
+Google Flow Story Studio — Fail-Closed Content-Hash Gate Ledger (v6)
 Tracks SHA-256 content hashes of episode inputs/outputs across every QA gate
 in <project_dir>/episodes/<epXX>/gate_status.json so downstream stages
 (especially CPU/GPU-heavy export_video.py) fail closed if any upstream gate
 was skipped, failed, or invalidated by a subsequent file edit.
+
+v6 Enhancements:
+  - Decoupled `spoken_script` hash: audio_qa & audio_review bind to ("audio", "spoken_script")
+    so editing visual prompts or visualSpec NEVER invalidates valid audio gates.
+  - Strict `visual_qc_result.json` (schemaVersion: 2) hash-bound provenance: verifies
+    images_sha256, anchors_sha256, facts_sha256, alignment_sha256, distinct Gate 1 & Gate 2
+    auditor UUIDs, and cross-model critic validation against `criticModelPreference`.
 
 Usage:
     python gate_ledger.py <project_dir> ep01 record visual_qc --pass --details "0 Critical/High"
@@ -26,8 +33,8 @@ GATE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "script_critic": ("script", "state"),
     "images_precheck": ("images",),
     "visual_qc": ("images", "anchors", "script"),
-    "audio_qa": ("audio", "script"),
-    "audio_review": ("audio", "script"),
+    "audio_qa": ("audio", "spoken_script"),
+    "audio_review": ("audio", "spoken_script"),
     "video_qa": ("video",),
 }
 
@@ -76,8 +83,6 @@ def compute_script_hash(project_dir: Path, ep_id: str) -> str | None:
     h.update(b"episode.json\0")
     h.update(_canonical_json_bytes(ep) if ep is not None else ep_path.read_bytes())
 
-    # Hash only script/visual-relevant subtrees of story_config.json so cosmetic video/endCard tweaks
-    # don't invalidate upstream lint, script_critic, visual_qc, or audio gates.
     cfg = _load_json_optional(project_dir / "story_config.json")
     if cfg is not None:
         script_cfg_view = {
@@ -94,6 +99,34 @@ def compute_script_hash(project_dir: Path, ep_id: str) -> str | None:
     return h.hexdigest()
 
 
+def compute_spoken_script_hash(project_dir: Path, ep_id: str) -> str | None:
+    """
+    Hashes ONLY spoken/audio-relevant fields of episode.json + story_config.json -> audio.
+    Editing visual prompts, visualSpec, anchors, or cameraZones never invalidates passing audio gates.
+    """
+    _, ep = _load_episode(project_dir, ep_id)
+    if ep is None:
+        return None
+    spoken_scenes = []
+    for sc in sorted(ep.get("scenes", []), key=lambda s: int(s.get("scene", 0))):
+        spoken_scenes.append({
+            "scene": sc.get("scene"),
+            "speaker": sc.get("speaker"),
+            "text": sc.get("text"),
+            "speechText": sc.get("speechText"),
+            "sfx": sc.get("sfx"),
+        })
+    cfg = _load_json_optional(project_dir / "story_config.json") or {}
+    payload = {
+        "number": ep.get("number"),
+        "title": ep.get("title"),
+        "language": cfg.get("language"),
+        "audio": cfg.get("audio"),
+        "scenes": spoken_scenes,
+    }
+    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
 def compute_state_hash(project_dir: Path) -> str:
     state_path = project_dir / "story_state.json"
     if not state_path.exists():
@@ -104,7 +137,7 @@ def compute_state_hash(project_dir: Path) -> str:
     ).hexdigest()
 
 
-def compute_anchors_hash(project_dir: Path) -> str:
+def compute_anchors_hash(project_dir: Path, ep_id: str | None = None) -> str:
     cfg = _load_json_optional(project_dir / "story_config.json")
     if not cfg:
         return "none"
@@ -120,6 +153,20 @@ def compute_anchors_hash(project_dir: Path) -> str:
             for plate in (set_cfg.get("masterPlates") or {}).values():
                 if plate:
                     paths.add(str(plate))
+            for zval in (set_cfg.get("cameraZones") or {}).values():
+                if isinstance(zval, dict) and zval.get("localImage"):
+                    paths.add(str(zval["localImage"]))
+    if ep_id:
+        _, ep = _load_episode(project_dir, ep_id)
+        sp = (ep or {}).get("statePlates")
+        if isinstance(sp, dict):
+            for v in sp.values():
+                if isinstance(v, dict) and v.get("localImage"):
+                    paths.add(str(v["localImage"]))
+        elif isinstance(sp, list):
+            for v in sp:
+                if isinstance(v, dict) and v.get("localImage"):
+                    paths.add(str(v["localImage"]))
     h = hashlib.sha256()
     for rel in sorted(paths):
         p = project_dir / rel
@@ -154,7 +201,6 @@ def compute_audio_hash(project_dir: Path, ep_id: str) -> str | None:
     if cfg and "audio" in cfg:
         h.update(b"audio_cfg\0")
         h.update(_canonical_json_bytes(cfg.get("audio")))
-        # Also hash binary bytes of any custom voiceCloneRef anchor files so redesigning a voice invalidates stale QA gates
         cast = (cfg.get("audio") or {}).get("orpheusCast") or {}
         ref_paths: set[str] = set()
         if isinstance(cast, dict):
@@ -196,14 +242,12 @@ def find_export_mp4(project_dir: Path, ep_id: str) -> Path | None:
     ep_num_str = re.sub(r"\D", "", ep_id)
     ep_num = int(ep["number"]) if (ep and "number" in ep) else (int(ep_num_str) if ep_num_str else None)
 
-    # 1. Exact expected export filename match
     if ep and ep_num is not None and ep.get("title"):
         series_title = cfg.get("projectTitle") or manifest.get("seriesTitle", "STORY")
         expected = exports_dir / f"{_sanitize_filename(series_title)}_S{season:02d}E{ep_num:02d}_{_sanitize_filename(ep['title'])}.mp4"
         if expected.exists():
             return expected
 
-    # 2. Season+Episode bounded regex match, preferring most recently modified file
     if ep_num is not None:
         pat = re.compile(rf"(?:^|_)S{season:02d}E{ep_num:02d}(?:_|\.)", re.IGNORECASE)
         candidates = [
@@ -213,7 +257,6 @@ def find_export_mp4(project_dir: Path, ep_id: str) -> Path | None:
         if candidates:
             return max(candidates, key=lambda p: p.stat().st_mtime)
 
-    # 3. Fallback: episode ID bounded token match, preferring most recently modified
     pat_fb = re.compile(rf"(?:^|_){re.escape(ep_id)}(?:_|\.)", re.IGNORECASE)
     candidates = [
         p for p in exports_dir.glob("*.mp4")
@@ -237,8 +280,9 @@ def compute_video_hash(project_dir: Path, ep_id: str) -> str | None:
 def compute_all_hashes(project_dir: Path, ep_id: str) -> dict[str, str | None]:
     return {
         "script": compute_script_hash(project_dir, ep_id),
+        "spoken_script": compute_spoken_script_hash(project_dir, ep_id),
         "state": compute_state_hash(project_dir),
-        "anchors": compute_anchors_hash(project_dir),
+        "anchors": compute_anchors_hash(project_dir, ep_id=ep_id),
         "images": compute_images_hash(project_dir, ep_id),
         "audio": compute_audio_hash(project_dir, ep_id),
         "video": compute_video_hash(project_dir, ep_id),
@@ -265,6 +309,28 @@ def _strict_nonneg_int(val, field: str) -> int:
     return val
 
 
+def _validate_critic_model(model_name: str, field_name: str, cfg: dict | None, writer_family: str) -> None:
+    if not model_name:
+        raise ValueError(f"Cannot record visual_qc PASS: missing '{field_name}' in visual_qc_result.json")
+    if model_name.strip().lower() == "inherit":
+        raise ValueError(f"Cannot record visual_qc PASS: '{field_name}' cannot be 'inherit' (cross-model critic required)")
+    if writer_family and writer_family.lower() in model_name.lower():
+        raise ValueError(
+            f"Cannot record visual_qc PASS: '{field_name}' ('{model_name}') matches writerModelFamily '{writer_family}'"
+        )
+    if cfg:
+        qc = cfg.get("qualityControl") or {}
+        allowed = list(qc.get("criticModelPreference") or [])
+        for k in ("criticModel", "criticFallbackModel"):
+            if qc.get(k) and qc[k] not in allowed:
+                allowed.append(qc[k])
+        if allowed and model_name not in allowed:
+            raise ValueError(
+                f"Cannot record visual_qc PASS: '{field_name}' ('{model_name}') is not in "
+                f"story_config.json criticModelPreference {allowed}"
+            )
+
+
 def _validate_visual_qc_evidence(
     project_dir: Path,
     ep_id: str,
@@ -272,14 +338,15 @@ def _validate_visual_qc_evidence(
     report_path: str | None = None,
 ) -> dict:
     """
-    Fail-closed validator for visual_qc --pass.
-    Refuses stale, incomplete, or failing QC reports by requiring a machine-readable
-    visual_qc_result.json covering 100% of episode.json scenes with 0 critical/high/schema
-    defects, anchor_sheet_passed == True, and timestamp >= newest scene image mtime.
+    Fail-closed v6 validator for visual_qc --pass.
+    Requires schemaVersion == 2 visual_qc_result.json bound by exact SHA-256 hashes to
+    images, anchors, visual_facts.json, and alignment_facts.json, with distinct Gate 1 & Gate 2
+    auditor UUIDs and cross-model critics, plus in-process qa_verify_facts() passing with 0 errors.
     """
     _, ep = _load_episode(project_dir, ep_id)
     if not ep or not ep.get("scenes"):
         raise ValueError(f"Cannot record visual_qc PASS: missing or empty episode.json for {ep_id}")
+    cfg = _load_json_optional(project_dir / "story_config.json")
 
     expected_scenes = {int(sc["scene"]) for sc in ep["scenes"] if "scene" in sc}
     max_img_mtime = 0.0
@@ -297,11 +364,16 @@ def _validate_visual_qc_evidence(
     if not jp.exists():
         raise ValueError(
             f"Cannot record visual_qc PASS: missing machine-readable QC manifest {jp}. "
-            "Run continuity-inspector + qa_media.py --mode verify-facts to generate visual_qc_result.json."
+            "Run continuity-inspector + story-alignment-reviewer + qa_media.py --mode verify-facts."
         )
     qc_data = json.loads(jp.read_text(encoding="utf-8-sig"))
     if not isinstance(qc_data, dict):
         raise ValueError(f"Cannot record visual_qc PASS: {jp.name} must be a JSON object")
+
+    if qc_data.get("schemaVersion") != 2:
+        raise ValueError(
+            f"Cannot record visual_qc PASS: {jp.name} must have schemaVersion=2 (got {qc_data.get('schemaVersion')!r})"
+        )
 
     critical = _strict_nonneg_int(qc_data.get("critical_count"), "critical_count")
     high = _strict_nonneg_int(qc_data.get("high_count"), "high_count")
@@ -315,26 +387,29 @@ def _validate_visual_qc_evidence(
     if qc_data.get("anchor_sheet_passed") is not True:
         raise ValueError("Cannot record visual_qc PASS: anchor_sheet_passed must be true in visual_qc_result.json")
 
-    # Provenance & dual-gate enforcement: block self-certification and skipped Gate 2
     uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
     g1_id = str(qc_data.get("gate1_auditor_id", "") or "").strip()
     g1_model = str(qc_data.get("gate1_model", "") or "").strip()
     g2_passed = qc_data.get("gate2_passed")
     g2_id = str(qc_data.get("gate2_auditor_id", "") or "").strip()
+    g2_model = str(qc_data.get("gate2_model", "") or "").strip()
+    writer_family = str(
+        qc_data.get("writer_model_family")
+        or ((cfg or {}).get("qualityControl") or {}).get("writerModelFamily")
+        or ""
+    ).strip()
+
     if not uuid_re.match(g1_id):
-        raise ValueError(
-            "Cannot record visual_qc PASS: missing valid UUID 'gate1_auditor_id' in visual_qc_result.json "
-            "(visual_qc_result.json must be produced from an independent continuity-inspector subagent run, not self-written)"
-        )
-    if not g1_model:
-        raise ValueError("Cannot record visual_qc PASS: missing 'gate1_model' in visual_qc_result.json")
+        raise ValueError("Cannot record visual_qc PASS: missing valid UUID 'gate1_auditor_id'")
     if g2_passed is not True or not uuid_re.match(g2_id):
         raise ValueError(
-            "Cannot record visual_qc PASS: Gate 2 (story-alignment-reviewer) must pass with a valid UUID 'gate2_auditor_id' "
-            "and 'gate2_passed': true in visual_qc_result.json"
+            "Cannot record visual_qc PASS: Gate 2 (story-alignment-reviewer) must pass with valid UUID 'gate2_auditor_id' and 'gate2_passed': true"
         )
     if g1_id.lower() == g2_id.lower():
         raise ValueError("Cannot record visual_qc PASS: gate1_auditor_id and gate2_auditor_id must be distinct subagent runs")
+
+    _validate_critic_model(g1_model, "gate1_model", cfg, writer_family)
+    _validate_critic_model(g2_model, "gate2_model", cfg, writer_family)
 
     audited_raw = qc_data.get("audited_scenes")
     if not isinstance(audited_raw, list):
@@ -347,7 +422,6 @@ def _validate_visual_qc_evidence(
             f"(audited {len(audited)}/{len(expected_scenes)})"
         )
 
-    # Freshness check: QC manifest (and optional markdown report) must not predate newest scene image
     if jp.stat().st_mtime + 2.0 < max_img_mtime:
         raise ValueError(
             f"Cannot record visual_qc PASS: {jp.name} is STALE (older than newest scene image). Re-run visual QC."
@@ -361,13 +435,54 @@ def _validate_visual_qc_evidence(
                 f"Cannot record visual_qc PASS: report {rp.name} is STALE (older than newest scene image). Re-run visual QC."
             )
 
+    facts_p = project_dir / "episodes" / ep_id / "visual_facts.json"
+    align_p = project_dir / "episodes" / ep_id / "alignment_facts.json"
+    if not facts_p.exists():
+        raise ValueError(f"Cannot record visual_qc PASS: missing {facts_p.name}")
+    if not align_p.exists():
+        raise ValueError(f"Cannot record visual_qc PASS: missing {align_p.name}")
+
+    # Content-hash binding checks (v6)
+    cur_images = compute_images_hash(project_dir, ep_id)
+    cur_anchors = compute_anchors_hash(project_dir, ep_id=ep_id)
+    cur_facts = _sha256_file(facts_p)
+    cur_align = _sha256_file(align_p)
+
+    for key, expected_hash in (
+        ("images_sha256", cur_images),
+        ("anchors_sha256", cur_anchors),
+        ("facts_sha256", cur_facts),
+        ("alignment_sha256", cur_align),
+    ):
+        actual = str(qc_data.get(key) or "").strip()
+        if not actual or actual != expected_hash:
+            raise ValueError(
+                f"Cannot record visual_qc PASS: '{key}' mismatch in {jp.name} "
+                f"(recorded={actual[:12] or 'MISSING'}, current={(expected_hash or '')[:12]}). Re-run visual QC."
+            )
+
+    try:
+        from qa_media import qa_verify_facts
+        fact_errors, _ = qa_verify_facts(project_dir, ep_id)
+    except Exception as exc:
+        raise ValueError(f"Cannot record visual_qc PASS: qa_verify_facts failed to execute ({exc})") from exc
+    if fact_errors:
+        preview = "; ".join(fact_errors[:5])
+        more = f" (+{len(fact_errors) - 5} more)" if len(fact_errors) > 5 else ""
+        raise ValueError(
+            f"Cannot record visual_qc PASS: verify-facts failed ({len(fact_errors)} error(s)): {preview}{more}"
+        )
+
     return {
         "qc_json": str(jp.relative_to(project_dir).as_posix()) if jp.is_relative_to(project_dir) else str(jp),
         "qc_json_sha256": _sha256_file(jp),
+        "facts_sha256": cur_facts,
+        "alignment_sha256": cur_align,
         "audited_count": len(audited),
         "gate1_auditor_id": g1_id,
         "gate1_model": g1_model,
         "gate2_auditor_id": g2_id,
+        "gate2_model": g2_model,
     }
 
 

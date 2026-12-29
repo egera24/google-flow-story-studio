@@ -23,6 +23,13 @@
     "aspectRatio": "16:9",
     "model": "Nano Banana 3",
     "resolution": "1k",
+    "resolutionPolicy": {
+      "plates": "2k",
+      "statePlates": "2k",
+      "wideCropSources": "2k",
+      "standardScenes": "1k",
+      "maxCropUpscaleFactor": 1.5
+    },
     "outputs": 1,
     "maxRetriesPerScene": 2
   },
@@ -89,12 +96,70 @@
         "left_prop": "left",
         "right_prop": "right"
       },
-      "masterPlates": {
-        "wide_day": "assets/anchors/plate_wide_day.jpg",
-        "wide_night": "assets/anchors/plate_wide_night.jpg",
-        "medium_action": "assets/anchors/plate_medium.jpg",
-        "reverse_angle": "assets/anchors/plate_reverse.jpg"
-      }
+      "cameraZones": {
+        "wide_day": {
+          "flowName": "PLATE_S01_Main_Set_Wide_Day",
+          "localImage": "assets/anchors/plate_wide_day.jpg",
+          "lightingMood": "warm_day",
+          "defaultShotScale": "wide",
+          "bakedProps": [],
+          "inspectionRois": [
+            [0.08, 0.14, 0.48, 0.72],
+            [0.48, 0.14, 0.92, 0.72]
+          ],
+          "visibleWalls": ["westWall", "northWall", "eastWall"],
+          "occludedWalls": ["southWall"]
+        },
+        "wide_night": {
+          "flowName": "PLATE_S01_Main_Set_Wide_Night",
+          "localImage": "assets/anchors/plate_wide_night.jpg",
+          "lightingMood": "cold_night",
+          "defaultShotScale": "wide",
+          "bakedProps": [],
+          "inspectionRois": [
+            [0.08, 0.14, 0.48, 0.72],
+            [0.48, 0.14, 0.92, 0.72]
+          ],
+          "visibleWalls": ["westWall", "northWall", "eastWall"],
+          "occludedWalls": ["southWall"]
+        },
+        "medium_action": {
+          "flowName": "PLATE_S01_Main_Set_Medium",
+          "localImage": "assets/anchors/plate_medium.jpg",
+          "lightingMood": "warm_day",
+          "defaultShotScale": "medium",
+          "bakedProps": ["key_prop"],
+          "inspectionRois": [
+            [0.10, 0.14, 0.55, 0.80],
+            [0.50, 0.14, 0.90, 0.80]
+          ],
+          "visibleWalls": ["westWall"],
+          "occludedWalls": ["eastWall", "southWall"]
+        },
+        "reverse_angle": {
+          "flowName": "PLATE_S01_Main_Set_Reverse",
+          "localImage": "assets/anchors/plate_reverse.jpg",
+          "lightingMood": "warm_day",
+          "defaultShotScale": "medium_wide",
+          "bakedProps": [],
+          "inspectionRois": [
+            [0.15, 0.15, 0.85, 0.85]
+          ],
+          "visibleWalls": ["eastWall", "northWall"],
+          "occludedWalls": ["westWall"]
+        }
+      },
+      "invariants": [
+        {
+          "id": "right_prop_position",
+          "appliesToZones": ["wide_day", "wide_night", "medium_action"],
+          "question": "Is right_prop visible on the right side of the main surface?",
+          "checkType": "bool",
+          "expected": true,
+          "allowedWhenCropped": ["not_visible", "cropped_out"],
+          "severity": "hard_blocker"
+        }
+      ]
     }
   },
   "anchors": {
@@ -104,7 +169,16 @@
         "flowName": "CHAR_Hero_v1",
         "flowCategory": "characters",
         "localImage": "assets/anchors/hero.jpg",
+        "isolatedStudioBg": true,
         "silhouetteLock": "Describe exact immutable body shape, clothing, colors, and distinguishing traits here.",
+        "positiveSurfacePhrase": "Describe the clean positive surface/costume look (used in compiled prompts, zero negations).",
+        "scaleRuler": "Describe concrete physical size relative to environment props (e.g., 4 inches tall, palm-sized).",
+        "immutableTraits": [
+          "List concrete visual traits that MUST appear whenever this character is on screen."
+        ],
+        "forbiddenTraits": [
+          "List defects that must NEVER appear (checked strictly in Gate 1 QC, never emitted as negations in prompts)."
+        ],
         "promptAlias": "the main protagonist character",
         "nonVerbal": false,
         "voiceFingerprint": {
@@ -122,15 +196,24 @@
         "flowName": "PROP_Key_Prop",
         "flowCategory": "characters",
         "localImage": "assets/anchors/key_prop.jpg",
-        "continuityLock": "Describe exact shape, lid/hardware, empty/full state, and surface contact rules here."
+        "isolatedStudioBg": true,
+        "continuityLock": "Describe exact shape, lid/hardware, empty/full state, and surface contact rules here.",
+        "positiveSurfacePhrase": "Describe exact clean material and silhouette in positive wording.",
+        "scaleRuler": "Describe concrete physical dimensions relative to surrounding props.",
+        "immutableTraits": [
+          "List immutable hardware/shape traits."
+        ],
+        "forbiddenTraits": [
+          "List forbidden prop mutations (checked strictly in Gate 1 QC)."
+        ]
       }
     ],
     "locations": [
       {
         "id": "main_set_day",
-        "flowName": "PLATE_S01_Main_Set_Day",
+        "flowName": "PLATE_S01_Main_Set_Wide_Day",
         "flowCategory": "images",
-        "localImage": "assets/anchors/set_day.jpg",
+        "localImage": "assets/anchors/plate_wide_day.jpg",
         "layoutLock": "Describe exact left-to-right spatial geography and permanent props here."
       }
     ]

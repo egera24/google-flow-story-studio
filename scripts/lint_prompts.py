@@ -1,12 +1,14 @@
 """
-Google Flow Story Studio — Zero-Cost Pre-Flight Prompt & TTS Linter
+Google Flow Story Studio — Zero-Cost Pre-Flight Prompt, Plate & TTS Linter (v6)
 Checks an episode's episode.json against story_config.json BEFORE opening Google Flow
 or running TTS, catching:
-  1. TTS pronunciation traps (stretched repeated letters, ALL-CAPS words, non-dictionary
-     interjections, chained em-dashes)
-  2. Forbidden IP keywords in prompts (from story_config.json visualStyle.forbiddenKeywords)
-  3. Solo-closeup IP-risk words (e.g. screaming/panicking/trapped) and ALL-CAPS shouting in prompts
-  4. Missing required anchor attachments when a scene prompt references a locked character/prop
+  1. TTS pronunciation traps, unsupported emotion tags, ellipses, speaker-cast mismatches
+  2. Forbidden IP keywords, negative-trait prompt lists, prompt drift vs compile_prompts.py
+  3. Zero-plate cameraZone loophole ([ZONE-NO-PLATE]) — every zone/statePlate must resolve
+     to an existing plate image on disk
+  4. Attachment cap (<=4, warn 5, error >5), redundant bakedProps attachments, hidden speakers
+  5. Physics grounding (surfaceContact), scaleRuler presence, wide_2k_crop pre-routing, and
+     shot-grammar diversity (>3 warn, >5 error consecutive identical (cameraZone, shotScale))
 
 Usage:
     python lint_prompts.py <project_dir> <ep01>
@@ -20,6 +22,7 @@ import re
 import sys
 from pathlib import Path
 
+from compile_prompts import compile_scene, compute_compiled_hash, resolve_zone_info
 from flow_workspace import validate_workspace
 from gate_ledger import record_gate
 
@@ -46,7 +49,6 @@ DEFAULT_SLOP_PHRASES = [
     "couldn't shake the feeling",
 ]
 
-
 VALID_CAMERAS = {"zoom-in", "zoom-out", "pan-left", "pan-right", "static", "shake"}
 VALID_VOICE_CLONE_EXTS = {".wav", ".mp3", ".flac"}
 TAPE_SPEED_MIN = 0.85
@@ -54,6 +56,25 @@ TAPE_SPEED_MAX = 1.08
 EMOTION_TAG_RE = re.compile(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", re.IGNORECASE)
 ANY_ANGLE_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9 _-]{1,24})>")
 ELLIPSIS_RE = re.compile(r"\.\.\.|…")
+
+# Detects stacked negative-trait lists ("no buttons, zero icing, without mouth") in image prompts
+NEGATION_LIST_RE = re.compile(
+    r"\b(?:no|zero|without)\s+(?:any\s+)?[a-z][a-z\-]*(?:\s+[a-z][a-z\-]*){0,2}\s*,\s*(?:no|zero|without)\b",
+    re.IGNORECASE,
+)
+
+
+def _check_negative_traits(prompt_low: str, forbidden_traits: list[str]) -> str | None:
+    m = NEGATION_LIST_RE.search(prompt_low)
+    if m:
+        return m.group(0)
+    for trait in forbidden_traits:
+        t = trait.strip().lower()
+        if not t or len(t) < 3:
+            continue
+        if re.search(rf"\b(?:no|zero|without)\s+(?:any\s+)?{re.escape(t)}\b", prompt_low):
+            return f"negated forbiddenTrait '{trait}'"
+    return None
 
 
 def lint_episode(
@@ -104,10 +125,9 @@ def lint_episode(
     # Audio cast & non-verbal character validation (Orpheus 3B + Chatterbox-Turbo)
     audio_cfg = cfg.get("audio", {})
     audio_engine = str(audio_cfg.get("engine", "orpheus")).strip().lower()
-    active_cast_dict = audio_cfg.get("orpheusCast", {})
+    active_cast_dict = audio_cfg.get("orpheusCast") or audio_cfg.get("cast") or {}
     active_cast = {k.lower() for k in active_cast_dict.keys()}
 
-    # Anti-robotic voice-shaping guardrails on active TTS cast
     for spk_name, prof in active_cast_dict.items():
         if not isinstance(prof, dict):
             continue
@@ -174,42 +194,56 @@ def lint_episode(
                 except Exception:
                     pass
 
-    # Collect configured anchor IDs, location IDs, promptAliases, and non-verbal characters
+    # Collect configured anchor IDs, location IDs, promptAliases, scaleRulers, forbiddenTraits, non-verbal characters
     known_anchors: set[str] = set()
     location_ids: set[str] = set()
+    location_images: dict[str, str] = {}
     non_verbal_ids: set[str] = set()
     char_aliases: list[tuple[str, str]] = []
+    char_scale_rulers: dict[str, str] = {}
+    all_forbidden_traits: list[str] = []
     for group in ("characters", "props", "locations"):
-        for item in cfg.get("anchors", {}).get(group, []):
+        for item in cfg.get("anchors", {}).get(group, []) or []:
+            if not isinstance(item, dict):
+                continue
             aid = item.get("id")
             if aid:
                 known_anchors.add(aid)
                 if group == "locations":
                     location_ids.add(aid)
+                    if item.get("localImage"):
+                        location_images[aid] = str(item["localImage"])
                 if group == "characters":
                     if item.get("nonVerbal") is True:
                         non_verbal_ids.add(aid.lower())
                     alias = str(item.get("promptAlias", "")).strip().lower()
                     if alias and len(alias) >= 6:
                         char_aliases.append((aid, alias))
+                    if item.get("scaleRuler"):
+                        char_scale_rulers[aid] = str(item["scaleRuler"]).strip()
+                for ft in item.get("forbiddenTraits") or []:
+                    if isinstance(ft, str) and ft.strip():
+                        all_forbidden_traits.append(ft.strip())
 
-    # Collect fixed left/right room geography locks, cameraZones, masterPlates, and roomInvariants from setMaps
+    # Collect fixed left/right room geography locks and real plate-backed zones from setMaps
     fixed_sides: dict[str, str] = {}
-    known_plates: set[str] = set()
-    known_zones: set[str] = set()
-    room_invariants: dict = {}
+    known_plate_zones: set[str] = set()
+    text_only_poses: set[str] = set()
     for set_cfg in cfg.get("setMaps", {}).values():
         if not isinstance(set_cfg, dict):
             continue
-        for prop_key, side in set_cfg.get("fixedSides", {}).items():
+        for prop_key, side in (set_cfg.get("fixedSides") or {}).items():
             if side in ("left", "right"):
                 fixed_sides[prop_key.lower().replace("_", " ")] = side
-        for pk in (set_cfg.get("masterPlates") or {}).keys():
-            known_plates.add(str(pk))
-        for zk in (set_cfg.get("cameraZones") or {}).keys():
-            known_zones.add(str(zk))
-        if isinstance(set_cfg.get("roomInvariants"), dict):
-            room_invariants.update(set_cfg["roomInvariants"])
+        cz_map = set_cfg.get("cameraZones") or {}
+        mp_map = set_cfg.get("masterPlates") or {}
+        for zk in set(cz_map.keys()) | set(mp_map.keys()):
+            known_plate_zones.add(str(zk))
+        fp_poses = (set_cfg.get("floorplan") or {}).get("cameraPoses") or {}
+        if isinstance(fp_poses, dict):
+            for pk in fp_poses.keys():
+                if str(pk) not in known_plate_zones:
+                    text_only_poses.add(str(pk))
 
     scenes = ep.get("scenes", [])
     if not scenes:
@@ -218,6 +252,30 @@ def lint_episode(
 
     seen_scene_nums: set[int] = set()
     dialogue_scenes = 0
+
+    # Track consecutive (cameraZone, shotScale) runs for shot-grammar diversity
+    run_key: tuple[str, str] | None = None
+    run_scenes: list[tuple[int, bool]] = []
+
+    def _flush_diversity_run() -> None:
+        if run_key is None or not run_key[0]:
+            return
+        if any(locked for _, locked in run_scenes):
+            return
+        run_len = len(run_scenes)
+        if run_len > 5:
+            first_s, last_s = run_scenes[0][0], run_scenes[-1][0]
+            errors.append(
+                f"Scenes {first_s:02d}-{last_s:02d} [SHOT-DIVERSITY]: {run_len} consecutive scenes share "
+                f"identical cameraZone='{run_key[0]}' & shotScale='{run_key[1]}' (max 5; vary framing or set lockedSequence: true)"
+            )
+        elif run_len > 3:
+            first_s, last_s = run_scenes[0][0], run_scenes[-1][0]
+            warnings.append(
+                f"Scenes {first_s:02d}-{last_s:02d} [SHOT-DIVERSITY]: {run_len} consecutive scenes share "
+                f"identical cameraZone='{run_key[0]}' & shotScale='{run_key[1]}' (consider varying angle/scale)"
+            )
+
     for sc in scenes:
         raw_num = sc.get("scene")
         try:
@@ -250,8 +308,9 @@ def lint_episode(
 
         prompt = sc.get("prompt", "")
         anchors = sc.get("anchors", None)
+        vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else None
 
-        # 1. TTS Pronunciation Checks on actual spoken text (speechText if present, else text)
+        # 1. TTS Pronunciation Checks
         clean_tts_text = EMOTION_TAG_RE.sub("", speech_text)
         for m in ANY_ANGLE_TAG_RE.finditer(clean_tts_text):
             warnings.append(
@@ -270,7 +329,7 @@ def lint_episode(
                     continue
                 errors.append(f"Scene {num:02d} [TTS]: '{token}' -> {reason}")
 
-        # 1b. Deterministic Anti-Slop & Animatic Pacing Checks (skipped in user_written mode)
+        # 1b. Deterministic Anti-Slop & Animatic Pacing Checks
         if not is_user_written:
             text_low = clean_tts_text.lower()
             for phrase in slop_phrases:
@@ -287,7 +346,39 @@ def lint_episode(
                     f"(limit {max_words_per_scene}; consider splitting to keep 3-6s animatic visual beats)"
                 )
 
-        # 2. Prompt IP-Safety, Style & Room-Invariant Checks (REQUIRED on every scene)
+        # 2. Resolve cameraZone / statePlateId & CLOSE v5 zero-plate loophole
+        camera_zone = str((vs.get("cameraZone") if vs else None) or sc.get("cameraZone") or "").strip()
+        state_plate_id = str((vs.get("statePlateId") if vs else None) or sc.get("statePlateId") or "").strip() or None
+        zone_info = resolve_zone_info(cfg, camera_zone or None, ep=ep, state_plate_id=state_plate_id)
+
+        if camera_zone or state_plate_id:
+            if zone_info is None:
+                if camera_zone in text_only_poses:
+                    errors.append(
+                        f"Scene {num:02d} [ZONE-NO-PLATE]: cameraZone '{camera_zone}' exists only in floorplan.cameraPoses "
+                        "without a backing Master Set Plate image (mint a 2K plate and register it in cameraZones)"
+                    )
+                else:
+                    errors.append(
+                        f"Scene {num:02d} [CAMERA-ZONE]: unknown cameraZone='{camera_zone}' / statePlateId='{state_plate_id}'"
+                    )
+            else:
+                plate_rel = str(zone_info.get("localImage") or "").strip()
+                if not plate_rel:
+                    errors.append(
+                        f"Scene {num:02d} [ZONE-NO-PLATE]: cameraZone '{camera_zone or state_plate_id}' has no localImage path"
+                    )
+                else:
+                    plate_path = Path(plate_rel)
+                    if not plate_path.is_absolute():
+                        plate_path = (project_dir / plate_path).resolve()
+                    if not plate_path.is_file():
+                        errors.append(
+                            f"Scene {num:02d} [ZONE-NO-PLATE]: plate image '{plate_rel}' for cameraZone "
+                            f"'{camera_zone or state_plate_id}' does not exist on disk ({plate_path})"
+                        )
+
+        # 3. Prompt, visualSpec, Negation, Physics & Pre-Routing Checks
         if not str(prompt or "").strip():
             errors.append(
                 f"Scene {num:02d} [PROMPT-MISSING]: missing 'prompt' field in episode.json "
@@ -306,9 +397,6 @@ def lint_episode(
                         f"(use calmer wording + 3/4 or wider framing to avoid visual IP blocks)"
                     )
 
-            # Check for room geography left/right contradictions against setMaps.fixedSides
-            # Require spatial placement prepositions ("on the left", "at the far left", "left wall/side/edge")
-            # so character actions ("glances left", "leans left") don't trigger false positives.
             for prop_phrase, expected_side in fixed_sides.items():
                 wrong_side = "left" if expected_side == "right" else "right"
                 pat_after = re.compile(
@@ -323,36 +411,36 @@ def lint_episode(
                         f"but setMaps locks it to '{expected_side}'"
                     )
 
-            # Check architectural roomInvariants contradictions in prompt text (ignoring explicit negations like "no kitchen table")
-            if room_invariants.get("kitchenTableExists") is False:
-                if re.search(r"(?<!\bno )(?<!\bzero )(?<!\bwithout )(?<!\bwithout a )\b(?:kitchen|dining|wooden)\s+table\b", p_low):
-                    errors.append(
-                        f"Scene {num:02d} [SET-INVARIANT]: prompt mentions a table, but setMaps.roomInvariants.kitchenTableExists is false"
-                    )
-            if room_invariants.get("snowExteriorOnly") is True:
-                if re.search(r"(?<!\bno )(?<!\bzero )(?<!\bwithout )\bsnow\s+(?:on|along)\s+(?:the\s+)?(?:inner|inside|interior)\s+(?:window\s*)?sill\b", p_low):
-                    errors.append(
-                        f"Scene {num:02d} [SET-INVARIANT]: prompt puts snow on interior sill, but snowExteriorOnly is true"
-                    )
-
-            # Flag known Google Flow third-party IP-filter triggers (single-frame edit phrasing or tight night closeups)
             if re.match(r"^\s*edit\s+the\s+attached\b", p_low):
                 warnings.append(
                     f"Scene {num:02d} [FLOW-IP-RISK]: prompt starts with 'Edit the attached...' "
-                    "(high Google Flow 3rd-party IP block rate ~80%; use full style prefix + Wide Master Plate)"
+                    "(high Google Flow 3rd-party IP block rate; use full style prefix + Master Plate or Flow's single-turn local edit)"
                 )
 
-            # Check for excessive ALL-CAPS emphasis in prompts (known to spike IP filters)
             caps_tokens = [
                 m.group(0)
                 for m in re.finditer(r"\b[A-Z]{4,}\b", prompt)
-                if m.group(0) not in {"NONE", "ZERO"}
+                if m.group(0) not in {"NONE", "ZERO", "PLATE", "CHAR", "PROP"}
             ]
             if len(caps_tokens) >= 3:
                 warnings.append(
                     f"Scene {num:02d} [PROMPT-CAPS]: multiple ALL-CAPS words {caps_tokens[:5]} "
                     f"(prefer natural lowercase phrasing)"
                 )
+
+            # Block negative trait lists when visualSpec is active (or warn on legacy prompts)
+            neg_hit = _check_negative_traits(p_low, all_forbidden_traits)
+            if neg_hit:
+                if vs is not None:
+                    errors.append(
+                        f"Scene {num:02d} [PROMPT-NEGATION]: prompt contains negative trait phrasing ({neg_hit}); "
+                        "keep prompts positive-only and evaluate forbiddenTraits strictly in Gate 1 QC"
+                    )
+                else:
+                    warnings.append(
+                        f"Scene {num:02d} [PROMPT-NEGATION]: prompt contains negative trait phrasing ({neg_hit}); "
+                        "consider migrating scene to visualSpec + compile_prompts.py"
+                    )
 
             # Cross-check character promptAliases referenced in prompt against declared anchors
             if isinstance(anchors, list):
@@ -364,16 +452,97 @@ def lint_episode(
                             f"but '{char_id}' is not listed in scene anchors"
                         )
 
-        # 3. Anchor & CameraZone Plate Attachment Validation (REQUIRED on every scene)
-        camera_zone = str(sc.get("cameraZone", "") or "").strip()
-        if camera_zone and (known_zones or known_plates):
-            valid_zones = known_zones | known_plates
-            if camera_zone not in valid_zones:
+        # 3b. visualSpec-specific compiler, physics, word-budget, speaker & pre-route checks
+        if vs is not None:
+            if not str(vs.get("surfaceContact") or "").strip():
                 errors.append(
-                    f"Scene {num:02d} [CAMERA-ZONE]: unknown cameraZone '{camera_zone}' "
-                    f"(valid: {', '.join(sorted(valid_zones))})"
+                    f"Scene {num:02d} [PHYSICS-NO-CONTACT]: visualSpec.surfaceContact is required for solid grounding"
+                )
+            atomic_action = str(vs.get("atomicAction") or "").strip()
+            if re.search(r"\band\s+then\b|,\s*then\b", atomic_action, re.IGNORECASE) or atomic_action.count(";") >= 2:
+                warnings.append(
+                    f"Scene {num:02d} [MULTI-ACTION]: visualSpec.atomicAction chains multiple sequential actions "
+                    "(keep 1 single atomic moment per still frame)"
                 )
 
+            # Compiler parity & prompt length check
+            if zone_info is not None:
+                try:
+                    exp_prompt, exp_manifest, _ = compile_scene(cfg, ep, sc)
+                    exp_hash = compute_compiled_hash(exp_prompt, exp_manifest)
+                    if sc.get("prompt") != exp_prompt or sc.get("promptCompiledHash") != exp_hash:
+                        errors.append(
+                            f"Scene {num:02d} [PROMPT-DRIFT]: scene.prompt / promptCompiledHash does not match "
+                            "compile_prompts.py output (run scripts/compile_prompts.py)"
+                        )
+                    p_words = len(re.findall(r"\b\w+(?:'\w+)?\b", exp_prompt))
+                    if p_words > 150:
+                        errors.append(
+                            f"Scene {num:02d} [PROMPT-LENGTH]: compiled prompt is {p_words} words (hard max 150)"
+                        )
+                    elif p_words > 120:
+                        warnings.append(
+                            f"Scene {num:02d} [PROMPT-LENGTH]: compiled prompt is {p_words} words (target 60-110)"
+                        )
+                except Exception as exc:
+                    errors.append(f"Scene {num:02d} [COMPILE-FAIL]: {exc}")
+
+            # Speaker visibility check (non-narrator, non-offscreen)
+            if speaker and speaker != "narrator" and sc.get("speakerOffscreen") is not True:
+                subj_ids = {str(s.get("id", "")).strip().lower() for s in (vs.get("subjects") or []) if isinstance(s, dict)}
+                baked_c = {str(c).strip().lower() for c in (zone_info.get("bakedCast") or [])} if zone_info else set()
+                if speaker not in subj_ids and speaker not in baked_c:
+                    errors.append(
+                        f"Scene {num:02d} [SPEAKER-HIDDEN]: speaker '{speaker}' is not in visualSpec.subjects "
+                        "or statePlate.bakedCast (add speaker to subjects or set speakerOffscreen: true)"
+                    )
+
+            # Pre-route tight dark solo close-ups with risk words to wide_2k_crop
+            shot_scale = str(vs.get("shotScale") or "").strip().lower()
+            mood_str = str(vs.get("lightingMood") or sc.get("mood") or "").strip().lower()
+            route = str(vs.get("route") or "direct").strip().lower()
+            is_dark = any(tok in mood_str for tok in ("night", "cold", "dark"))
+            has_risk = any(re.search(rf"\b{re.escape(rw)}\b", (prompt or "").lower()) for rw in risk_words)
+            if shot_scale == "close_up" and is_dark and has_risk and route != "wide_2k_crop":
+                warnings.append(
+                    f"Scene {num:02d} [PRE-ROUTE-2K-CROP]: dark close_up with IP risk word should set "
+                    "visualSpec.route='wide_2k_crop' (generate 2K wide + local crop <=1.5x)"
+                )
+
+            # Check scaleRuler presence when a scaled character appears alongside another subject/prop
+            subj_list = [s for s in (vs.get("subjects") or []) if isinstance(s, dict)]
+            if len(subj_list) > 1 or (vs.get("activeProps") or []):
+                for subj in subj_list:
+                    cid = str(subj.get("id", "")).strip()
+                    if cid in char_scale_rulers:
+                        ruler = str(subj.get("scaleRulerOverride") or char_scale_rulers[cid]).strip()
+                        if ruler and ruler.lower() not in (prompt or "").lower():
+                            errors.append(
+                                f"Scene {num:02d} [SCALE-RULER]: character '{cid}' defines scaleRuler but it is missing from prompt"
+                            )
+
+        # 4. Attachment Manifest & Baked Prop Hygiene
+        manifest = sc.get("attachmentManifest")
+        baked_props = {str(p) for p in (zone_info.get("bakedProps") or [])} if zone_info else set()
+        if isinstance(manifest, list):
+            if len(manifest) > 5:
+                errors.append(
+                    f"Scene {num:02d} [ATTACH-CAP]: attachmentManifest has {len(manifest)} attachments (hard max 5, target <= 4)"
+                )
+            elif len(manifest) == 5:
+                warnings.append(
+                    f"Scene {num:02d} [ATTACH-CAP]: attachmentManifest has 5 attachments (target <= 4 to avoid reference crowding)"
+                )
+            for item in manifest:
+                if isinstance(item, dict) and item.get("role") == "prop_identity":
+                    pid = str(item.get("id", "")).strip()
+                    if pid in baked_props:
+                        errors.append(
+                            f"Scene {num:02d} [ATTACH-BAKED-PROP]: prop '{pid}' is already baked into plate "
+                            f"'{camera_zone or state_plate_id}' — omit it from attachmentManifest"
+                        )
+
+        # 5. Anchor list & Plate backing validation
         if not isinstance(anchors, list) or len(anchors) == 0:
             errors.append(
                 f"Scene {num:02d} [ANCHORS-MISSING]: missing or empty 'anchors' list in episode.json"
@@ -382,14 +551,34 @@ def lint_episode(
             for aid in anchors:
                 if known_anchors and aid not in known_anchors:
                     errors.append(
-                        f"Scene {num:02d} [ANCHORS]: unknown anchor id '{aid}' "
-                        f"(not defined in story_config.json)"
+                        f"Scene {num:02d} [ANCHORS]: unknown anchor id '{aid}' (not defined in story_config.json)"
                     )
-            if (location_ids or known_zones or known_plates) and not camera_zone and not (set(anchors) & location_ids):
+                if aid in baked_props and manifest is None:
+                    errors.append(
+                        f"Scene {num:02d} [ATTACH-BAKED-PROP]: prop '{aid}' is already baked into plate "
+                        f"'{camera_zone or state_plate_id}' — remove from scene.anchors"
+                    )
+            if (location_ids or known_plate_zones) and not camera_zone and not state_plate_id and not (set(anchors) & location_ids):
                 errors.append(
-                    f"Scene {num:02d} [ANCHORS-NO-PLATE]: scene has neither 'cameraZone' nor a location/set plate anchor "
-                    f"(bare character+prop generation drifts room geometry)"
+                    f"Scene {num:02d} [ANCHORS-NO-PLATE]: scene has neither 'cameraZone', 'statePlateId', nor a location plate anchor"
                 )
+
+        # 6. Shot-Grammar Diversity tracking
+        eff_scale = str(
+            (vs.get("shotScale") if vs else None)
+            or (zone_info.get("defaultShotScale") if zone_info else None)
+            or "default"
+        ).strip().lower()
+        cur_key = (camera_zone or state_plate_id or "", eff_scale)
+        is_locked = bool((vs.get("lockedSequence") if vs else False) or sc.get("lockedSequence"))
+        if cur_key == run_key:
+            run_scenes.append((num, is_locked))
+        else:
+            _flush_diversity_run()
+            run_key = cur_key
+            run_scenes = [(num, is_locked)]
+
+    _flush_diversity_run()
 
     # Episode-level dialogue ratio check (for multi-character casts, AI/co-written only)
     if not is_user_written and has_multi_cast and len(scenes) >= 8:
@@ -404,7 +593,7 @@ def lint_episode(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Lint episode.json for IP safety, anchors, and TTS hygiene")
+    parser = argparse.ArgumentParser(description="Lint episode.json for IP safety, plates, anchors, and TTS hygiene")
     parser.add_argument("project_dir", help="Path to project directory containing story_config.json")
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
     parser.add_argument(

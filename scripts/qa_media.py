@@ -1,36 +1,28 @@
 """
-Google Flow Story Studio — Deterministic Image, Audio & Video Media QA (Pre-Flight + Gate 3)
-Runs fast, zero-AI signal & structural checks on downloaded scene images, generated TTS audio,
-and rendered MP4/SRT exports, and records SHA-256 content-hash pass/fail stamps in gate_status.json:
+Google Flow Story Studio — Deterministic Image, Audio & Video Media QA (v6)
+100% story-agnostic signal & structural QA for downloaded scene images, generated TTS audio,
+and rendered MP4/SRT exports, stamping SHA-256 content-hash results in gate_status.json:
 
   - Image Pre-Check (--mode images):
-      1. Decode integrity, minimum resolution, and 16:9 (or story_config) aspect ratio
-      2. Blank / solid-color / severe black-or-white clipping check
-      3. Exact SHA-256 duplicate download detection across scenes (Blocking Error)
-      4. 64-bit DCT perceptual hash (pHash) near-duplicate warning across scenes
-  - Audio QA (--mode audio):
-      1. DSP sanity check per scene: digital silence, peak clipping, speaking-rate anomalies
-      2. Default-ON local faster-whisper ASR round-trip check (small.en int8 on CPU; --no-whisper
-         to skip): compares against speechText (falling back to text), passes a natural-sentence
-         proper-noun initial_prompt from story_config.json, normalizes contractions & numbers,
-         flags literal spoken emotion tags ([ASR-TAG-SPOKEN]), multi-word n-gram loops ([ASR-LOOP]),
-         length-ratio blowups, and high WER
-      3. Auto-generates episodes/epXX/audio/_qa_preview.mp3 (stitched full episode with 80ms 880Hz
-         scene-boundary chimes + silence) and _qa_preview_map.json so media-qa-reviewer (Mode A)
-         can audit 100% of episode audio in 1 single read_file call
-  - Video QA (--mode video):
-      1. ffprobe spec check (1920x1080, 30fps, yuv420p, bt709, 48kHz stereo AAC)
-      2. EBU R128 loudnorm check (-14 LUFS target, <= -0.2 dBTP)
-      3. blackdetect check (unexpected black dropouts > 1.5s)
-      4. vidstabdetect motion-vector jitter check (flags zoompan-style oscillation)
-      5. .srt subtitle integrity check (overlaps, leaked <tags>, >46 char lines)
+      1. Decode integrity, minimum resolution, 16:9 aspect ratio, and resolution-tier parity
+      2. Blank / solid-color / clipping check, exact SHA-256 duplicate & pHash near-duplicate checks
+      3. Studio-Isolation CV check on CHAR_* / PROP_* anchors (isolatedStudioBg: true)
+      4. Mood-grouped Laplacian sharpness (<0.30x median) & bits-per-pixel (<0.45x median) gates
+      5. Split high-res anchor sheets (_anchors_cast.jpg & _anchors_sets.jpg at 1024x576 tiles),
+         contact sheets, and per-zone multi-ROI _detail_crops_<epXX>.jpg
+      6. Auto-emits dynamic story-agnostic episodes/<epXX>/_expected_facts_schema_<epXX>.json (v2)
+  - Dynamic Fact & Alignment Verification (--mode verify-facts):
+      1. Validates visual_facts.json (schemaVersion: 2) against _expected_facts_schema_<epXX>.json
+         requiring non-empty observation before status and blocking on hard_blocker fail/uncertain
+      2. Validates optional 3D floorplan geometry checks when configured
+      3. Validates Gate 2 alignment_facts.json (schemaVersion: 2) with 0 blocking misalignments
+  - Audio QA (--mode audio) & Video QA (--mode video)
 
 Usage:
     python qa_media.py <project_dir> ep01 --mode images
+    python qa_media.py <project_dir> ep01 --mode verify-facts
     python qa_media.py <project_dir> ep01 --mode audio
-    python qa_media.py <project_dir> ep01 --mode audio --no-whisper
     python qa_media.py <project_dir> ep01 --mode video
-    python qa_media.py <project_dir> ep01 --mode all
 """
 
 from __future__ import annotations
@@ -44,14 +36,17 @@ import hashlib
 import json
 import math
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from compile_prompts import resolve_zone_info
 from gate_ledger import find_export_mp4, record_gate
 
 EMOTION_TAGS = ("gasp", "sigh", "chuckle", "laugh", "groan", "sniffle", "cough", "yawn")
+VALID_CHECK_STATUSES = {"pass", "fail", "uncertain", "occluded", "not_applicable"}
 
 _CONTRACTIONS: dict[str, str] = {
     "can't": "cannot",
@@ -92,7 +87,6 @@ def _int_to_words(n: int) -> str:
 
 
 def _decode_audio_16k_f32(aud_path: Path):
-    """Decodes any audio file to 16kHz mono float32 NumPy array via FFmpeg (bypasses PyAV API churn)."""
     import numpy as np
 
     proc = subprocess.run(
@@ -127,8 +121,6 @@ def _normalize_words(text: str) -> list[str]:
             clean = re.sub(rf"{re.escape(k)}\b", v, clean)
         else:
             clean = re.sub(rf"\b{re.escape(k)}\b", v, clean)
-    # Collapse remaining intra-word apostrophes (e.g. possessives: "steve's" -> "steves")
-    # so missing apostrophes in Whisper transcripts don't double-count as split tokens.
     clean = re.sub(r"(?<=[a-z])'(?=[a-z])", "", clean)
     clean = re.sub(r"\b(\d{1,3})\b", lambda m: _int_to_words(int(m.group(1))), clean)
     clean = re.sub(r"[^a-z0-9\s]", " ", clean)
@@ -150,7 +142,6 @@ def _word_error_rate(ref: list[str], hyp: list[str]) -> float:
 
 
 def _has_ngram_loop(words: list[str], min_repeats: int = 3) -> str | None:
-    """Detects 1-, 2-, 3-, or 4-word phrases repeated min_repeats+ times consecutively."""
     total = len(words)
     for n in (1, 2, 3, 4):
         if total < n * min_repeats:
@@ -168,7 +159,6 @@ def _has_ngram_loop(words: list[str], min_repeats: int = 3) -> str | None:
 
 
 def _clean_anchor_label(raw: str) -> str:
-    # Strip trailing version suffixes like _v2 and convert snake_case to Title Case
     cleaned = re.sub(r"_v\d+$", "", raw.strip(), flags=re.IGNORECASE)
     cleaned = cleaned.replace("_", " ").strip()
     if cleaned.islower():
@@ -177,10 +167,6 @@ def _clean_anchor_label(raw: str) -> str:
 
 
 def _build_proper_noun_prompt(project_dir: Path) -> str | None:
-    """
-    Builds one short natural sentence containing proper character & prop names from story_config.json
-    (under 224 Whisper tokens, excluding internal location slugs like 'kitchen_day').
-    """
     cfg_path = project_dir / "story_config.json"
     if not cfg_path.exists():
         return None
@@ -230,19 +216,16 @@ def _build_proper_noun_prompt(project_dir: Path) -> str | None:
 
 
 def _compute_phash_64(pil_img) -> int:
-    """Pure NumPy + Pillow 64-bit DCT perceptual hash (32x32 grayscale -> top-left 8x8 low-freq DCT)."""
     import numpy as np
 
     gray = pil_img.convert("L").resize((32, 32))
     arr = np.asarray(gray, dtype=np.float32)
-    # Separable 1D Type-II DCT basis matrix (32x32)
     n = 32
     k = np.arange(n, dtype=np.float32)[:, None]
     i = np.arange(n, dtype=np.float32)[None, :]
     basis = np.cos(math.pi * (2.0 * i + 1.0) * k / (2.0 * n))
     dct = basis @ arr @ basis.T
     low = dct[:8, :8].flatten()
-    # Exclude DC component [0] when computing median threshold
     med = float(np.median(low[1:]))
     bits = low > med
     val = 0
@@ -256,36 +239,91 @@ def _hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def _render_detail_crop_strip(
-    items: list[tuple[str, Path]],
+def _compute_laplacian_variance(pil_img) -> float:
+    """Computes discrete 3x3 Laplacian variance on grayscale image (pure NumPy, no OpenCV required)."""
+    import numpy as np
+
+    gray = np.asarray(pil_img.convert("L"), dtype=np.float32)
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    lap = (
+        gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+        - 4.0 * gray[1:-1, 1:-1]
+    )
+    return float(lap.var())
+
+
+def _check_studio_isolation(pil_img) -> tuple[bool, float, float]:
+    """
+    Checks whether the outer 6% border perimeter of a CHAR_*/PROP_* anchor is a clean neutral
+    studio backdrop rather than a cluttered full-room scene.
+    Returns (is_isolated, border_color_std, border_edge_mean).
+    """
+    import numpy as np
+
+    rgb = np.asarray(pil_img.convert("RGB"), dtype=np.float32)
+    h, w, _ = rgb.shape
+    bh = max(4, int(round(h * 0.06)))
+    bw = max(4, int(round(w * 0.06)))
+
+    top = rgb[:bh, :, :]
+    bottom = rgb[h - bh :, :, :]
+    left = rgb[bh : h - bh, :bw, :]
+    right = rgb[bh : h - bh, w - bw :, :]
+
+    border_px = np.concatenate(
+        [top.reshape(-1, 3), bottom.reshape(-1, 3), left.reshape(-1, 3), right.reshape(-1, 3)],
+        axis=0,
+    )
+    border_std = float(np.mean(np.std(border_px, axis=0)))
+
+    gray = np.asarray(pil_img.convert("L"), dtype=np.float32)
+    strips = [gray[:bh, :], gray[h - bh :, :], gray[bh : h - bh, :bw], gray[bh : h - bh, w - bw :]]
+    grads = []
+    for st in strips:
+        if st.shape[0] >= 2 and st.shape[1] >= 2:
+            gx = np.abs(np.diff(st, axis=1)).mean()
+            gy = np.abs(np.diff(st, axis=0)).mean()
+            grads.append(float((gx + gy) * 0.5))
+    border_edge = float(sum(grads) / max(len(grads), 1))
+
+    is_isolated = not (border_std > 32.0 or (border_std > 20.0 and border_edge > 7.5))
+    return is_isolated, round(border_std, 2), round(border_edge, 2)
+
+
+def _render_multi_roi_detail_strip(
+    roi_items: list[tuple[str, Path, tuple[float, float, float, float]]],
     out_path: Path,
-    crop_box_norm: tuple[float, float, float, float] = (0.06, 0.14, 0.48, 0.56),
     cols: int = 4,
     tile_w: int = 480,
     tile_h: int = 270,
 ) -> Path | None:
-    """Renders an aspect-preserving high-res cropped detail strip so tiny defects (e.g. 3px mouths) are obvious."""
-    if not items:
+    """Renders per-zone multi-ROI detail crops so every active actor/prop region is magnified."""
+    if not roi_items:
         return None
     from PIL import Image, ImageDraw
 
-    x1n, y1n, x2n, y2n = crop_box_norm
-    if not (0.0 <= x1n < x2n <= 1.0 and 0.0 <= y1n < y2n <= 1.0):
-        x1n, y1n, x2n, y2n = (0.06, 0.14, 0.48, 0.56)
-    rows = math.ceil(len(items) / cols)
+    rows = math.ceil(len(roi_items) / cols)
     pad = 8
     sheet = Image.new("RGB", (cols * tile_w + (cols + 1) * pad, rows * tile_h + (rows + 1) * pad), (18, 18, 22))
     draw = ImageDraw.Draw(sheet)
 
-    for idx, (label, p) in enumerate(items):
+    for idx, (label, p, box) in enumerate(roi_items):
         r, c = divmod(idx, cols)
         x0 = pad + c * (tile_w + pad)
         y0 = pad + r * (tile_h + pad)
+        x1n, y1n, x2n, y2n = box
+        if not (0.0 <= x1n < x2n <= 1.0 and 0.0 <= y1n < y2n <= 1.0):
+            x1n, y1n, x2n, y2n = (0.06, 0.14, 0.48, 0.56)
         try:
             with Image.open(p) as im:
                 rgb = im.convert("RGB")
                 w, h = rgb.size
-                cx1, cy1, cx2, cy2 = int(w * x1n), int(h * y1n), max(int(w * x1n) + 1, int(w * x2n)), max(int(h * y1n) + 1, int(h * y2n))
+                cx1, cy1 = int(w * x1n), int(h * y1n)
+                cx2, cy2 = max(cx1 + 1, int(w * x2n)), max(cy1 + 1, int(h * y2n))
                 cropped = rgb.crop((cx1, cy1, cx2, cy2))
                 cropped.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
                 ox = x0 + (tile_w - cropped.width) // 2
@@ -303,7 +341,6 @@ def _render_detail_crop_strip(
 
 
 def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: int = 4, tile_w: int = 640, tile_h: int = 360) -> Path | None:
-    """Renders a labeled contact sheet JPEG from (label, image_path) pairs for fast bird's-eye VLM review."""
     if not items:
         return None
     from PIL import Image, ImageDraw
@@ -325,7 +362,6 @@ def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: i
                 sheet.paste(thumb, (x0, y0))
         except Exception:
             draw.rectangle([x0, y0, x0 + tile_w, y0 + tile_h], fill=(80, 20, 20))
-        # Burn high-contrast label badge in top-left corner
         badge_w = min(tile_w, max(64, len(label) * 7 + 16))
         draw.rectangle([x0, y0, x0 + badge_w, y0 + 22], fill=(0, 0, 0))
         draw.text((x0 + 6, y0 + 5), label, fill=(255, 240, 120))
@@ -335,33 +371,249 @@ def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: i
     return out_path
 
 
-def _collect_anchor_files(project_dir: Path) -> list[tuple[str, Path]]:
+def _collect_anchor_groups(project_dir: Path, ep: dict | None = None) -> tuple[list[tuple[str, Path, dict]], list[tuple[str, Path]]]:
+    """
+    Returns:
+      - cast_items: list of (label, path, meta_dict) for characters & props
+      - set_items:  list of (label, path) for locations, cameraZones, masterPlates, and episode statePlates
+    """
     cfg_path = project_dir / "story_config.json"
     if not cfg_path.exists():
-        return []
+        return [], []
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except Exception:
-        return []
-    seen: set[Path] = set()
-    out: list[tuple[str, Path]] = []
-    for group in ("characters", "props", "locations"):
-        for item in cfg.get("anchors", {}).get(group, []):
+        return [], []
+
+    seen_cast: set[Path] = set()
+    seen_sets: set[Path] = set()
+    cast_items: list[tuple[str, Path, dict]] = []
+    set_items: list[tuple[str, Path]] = []
+
+    for group in ("characters", "props"):
+        for item in cfg.get("anchors", {}).get(group, []) or []:
+            if not isinstance(item, dict):
+                continue
             rel = item.get("localImage")
             if rel:
                 p = (project_dir / rel).resolve()
-                if p.exists() and p not in seen:
-                    seen.add(p)
-                    out.append((f"{group[:4].upper()}:{item.get('id', p.stem)}", p))
-    for set_name, set_cfg in (cfg.get("setMaps") or {}).items():
-        if isinstance(set_cfg, dict):
-            for pk, rel in (set_cfg.get("masterPlates") or {}).items():
-                if rel:
-                    p = (project_dir / rel).resolve()
-                    if p.exists() and p not in seen:
-                        seen.add(p)
-                        out.append((f"PLATE:{pk}", p))
-    return out
+                if p.exists() and p not in seen_cast:
+                    seen_cast.add(p)
+                    cast_items.append((f"{group[:4].upper()}:{item.get('id', p.stem)}", p, item))
+
+    for item in cfg.get("anchors", {}).get("locations", []) or []:
+        if not isinstance(item, dict):
+            continue
+        rel = item.get("localImage")
+        if rel:
+            p = (project_dir / rel).resolve()
+            if p.exists() and p not in seen_sets:
+                seen_sets.add(p)
+                set_items.append((f"LOC:{item.get('id', p.stem)}", p))
+
+    for set_cfg in (cfg.get("setMaps") or {}).values():
+        if not isinstance(set_cfg, dict):
+            continue
+        for zk, zval in (set_cfg.get("cameraZones") or {}).items():
+            if isinstance(zval, dict) and zval.get("localImage"):
+                p = (project_dir / zval["localImage"]).resolve()
+                if p.exists() and p not in seen_sets:
+                    seen_sets.add(p)
+                    set_items.append((f"PLATE:{zk}", p))
+        for pk, rel in (set_cfg.get("masterPlates") or {}).items():
+            if rel:
+                p = (project_dir / rel).resolve()
+                if p.exists() and p not in seen_sets:
+                    seen_sets.add(p)
+                    set_items.append((f"PLATE:{pk}", p))
+
+    if isinstance(ep, dict):
+        sp = ep.get("statePlates")
+        sp_list = list(sp.values()) if isinstance(sp, dict) else (sp if isinstance(sp, list) else [])
+        for item in sp_list:
+            if isinstance(item, dict) and item.get("localImage"):
+                p = (project_dir / item["localImage"]).resolve()
+                if p.exists() and p not in seen_sets:
+                    seen_sets.add(p)
+                    set_items.append((f"STATE:{item.get('id', p.stem)}", p))
+
+    return cast_items, set_items
+
+
+def _resolve_scene_setmap(cfg: dict, sc: dict) -> dict:
+    """Resolves the setMap dict matching a scene's cameraZone (including floorplan.cameraPoses)."""
+    set_maps = cfg.get("setMaps") or {}
+    if not isinstance(set_maps, dict) or not set_maps:
+        return {}
+    vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+    zone = str(vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
+    if zone:
+        for set_cfg in set_maps.values():
+            if not isinstance(set_cfg, dict):
+                continue
+            zones = set_cfg.get("cameraZones") or {}
+            plates = set_cfg.get("masterPlates") or {}
+            poses = (set_cfg.get("floorplan") or {}).get("cameraPoses") or {}
+            if (
+                (isinstance(zones, dict) and zone in zones)
+                or (isinstance(plates, dict) and zone in plates)
+                or (isinstance(poses, dict) and zone in poses)
+            ):
+                return set_cfg
+    if len(set_maps) == 1:
+        only_cfg = next(iter(set_maps.values()))
+        return only_cfg if isinstance(only_cfg, dict) else {}
+    return {}
+
+
+def build_expected_facts_schema(project_dir: Path, ep_id: str, cfg: dict, ep: dict) -> dict:
+    """
+    Deterministically generates the story-agnostic schemaVersion=2 expected atomic checks
+    for every scene (3–7 targeted checks/scene derived strictly from story_config.json & episode.json).
+    """
+    char_by_id: dict[str, dict] = {}
+    for ch in (cfg.get("anchors") or {}).get("characters", []) or []:
+        if isinstance(ch, dict) and ch.get("id"):
+            char_by_id[str(ch["id"])] = ch
+
+    scene_schemas: list[dict] = []
+    for sc in sorted(ep.get("scenes", []), key=lambda s: int(s.get("scene", 0))):
+        num = int(sc.get("scene", 0))
+        vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+        zone = str(vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
+        sp_id = str(vs.get("statePlateId") or sc.get("statePlateId") or "").strip() or None
+        set_cfg = _resolve_scene_setmap(cfg, sc)
+        zone_info = resolve_zone_info(cfg, zone or None, ep=ep, state_plate_id=sp_id)
+
+        checks: list[dict] = [
+            {
+                "id": "grounding_ok",
+                "question": "Are all objects and characters physically grounded on solid surfaces (no floating or unbraced levitation)?",
+                "checkType": "bool",
+                "expected": True,
+                "allowedWhenCropped": [],
+                "severity": "hard_blocker",
+            },
+            {
+                "id": "scale_ok",
+                "question": "Are relative sizes between characters, props, and set architecture consistent with configured scaleRuler locks?",
+                "checkType": "bool",
+                "expected": True,
+                "allowedWhenCropped": [],
+                "severity": "hard_blocker",
+            },
+        ]
+
+        # Declarative setMap invariants applicable to this scene's cameraZone
+        for inv in (set_cfg.get("invariants") or []):
+            if not isinstance(inv, dict) or not inv.get("id"):
+                continue
+            applies = inv.get("appliesToZones") or []
+            if applies and zone and zone not in applies:
+                continue
+            checks.append(
+                {
+                    "id": str(inv["id"]),
+                    "question": str(inv.get("question") or f"Does invariant '{inv['id']}' hold?"),
+                    "checkType": str(inv.get("checkType") or "bool"),
+                    "expected": inv.get("expected", True),
+                    "allowedWhenCropped": list(inv.get("allowedWhenCropped") or ["not_visible", "cropped_out"]),
+                    "severity": str(inv.get("severity") or "hard_blocker"),
+                }
+            )
+
+        # Active characters (from visualSpec.subjects, scene.anchors, expectedContainerCast, or statePlate.bakedCast)
+        active_char_ids: list[str] = []
+        for s in (vs.get("subjects") or []):
+            if isinstance(s, dict) and s.get("id") and str(s["id"]) in char_by_id:
+                if str(s["id"]) not in active_char_ids:
+                    active_char_ids.append(str(s["id"]))
+        for a in (sc.get("anchors") or []):
+            if str(a) in char_by_id and str(a) not in active_char_ids:
+                active_char_ids.append(str(a))
+        for c in (sc.get("expectedContainerCast") or []):
+            if str(c) in char_by_id and str(c) not in active_char_ids:
+                active_char_ids.append(str(c))
+        if zone_info:
+            for c in (zone_info.get("bakedCast") or []):
+                if str(c) in char_by_id and str(c) not in active_char_ids:
+                    active_char_ids.append(str(c))
+
+        for cid in active_char_ids:
+            ch = char_by_id[cid]
+            imm = [str(t) for t in (ch.get("immutableTraits") or []) if str(t).strip()]
+            forb = [str(t) for t in (ch.get("forbiddenTraits") or []) if str(t).strip()]
+            if imm or forb or ch.get("silhouetteLock"):
+                q_parts = []
+                if imm:
+                    q_parts.append("MUST have: " + "; ".join(imm))
+                elif ch.get("silhouetteLock"):
+                    q_parts.append("Silhouette lock: " + str(ch["silhouetteLock"])[:160])
+                if forb:
+                    q_parts.append("FORBIDDEN: " + "; ".join(forb))
+                checks.append(
+                    {
+                        "id": f"char_{cid}_traits",
+                        "question": f"Character '{cid}' visual integrity — " + " | ".join(q_parts),
+                        "checkType": "bool",
+                        "expected": True,
+                        "allowedWhenCropped": ["occluded", "not_applicable"],
+                        "severity": "hard_blocker",
+                    }
+                )
+            if ch.get("nonVerbal") is True:
+                checks.append(
+                    {
+                        "id": f"non_verbal_{cid}_no_mouth",
+                        "question": f"Non-verbal character '{cid}' must have ZERO mouth (eyes/expression only).",
+                        "checkType": "bool",
+                        "expected": True,
+                        "allowedWhenCropped": ["occluded", "not_applicable"],
+                        "severity": "hard_blocker",
+                    }
+                )
+
+        exp_cast = sc.get("expectedContainerCast")
+        if isinstance(exp_cast, list) and exp_cast:
+            checks.append(
+                {
+                    "id": "expected_container_cast",
+                    "question": f"Are all expected persistent container characters {exp_cast} visibly present?",
+                    "checkType": "bool",
+                    "expected": True,
+                    "allowedWhenCropped": ["occluded", "not_applicable"],
+                    "severity": "hard_blocker",
+                }
+            )
+
+        floorplan = set_cfg.get("floorplan") if isinstance(set_cfg.get("floorplan"), dict) else None
+        if floorplan:
+            occluded = list((zone_info or {}).get("occludedWalls") or [])
+            checks.append(
+                {
+                    "id": "geometry_3d_ok",
+                    "question": f"Is 3D wall geometry, fixture coplanarity, and camera pose feasible for '{zone or 'scene'}' (occluded walls: {occluded})?",
+                    "checkType": "bool",
+                    "expected": True,
+                    "allowedWhenCropped": [],
+                    "severity": "hard_blocker",
+                }
+            )
+
+        scene_schemas.append(
+            {
+                "scene": num,
+                "cameraZone": zone or None,
+                "statePlateId": sp_id,
+                "checks": checks,
+            }
+        )
+
+    return {
+        "schemaVersion": 2,
+        "episode": ep_id,
+        "scenes": scene_schemas,
+    }
 
 
 def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
@@ -375,17 +627,18 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
 
-    expected_aspect = 16.0 / 9.0
     cfg_path = project_dir / "story_config.json"
-    if cfg_path.exists():
-        try:
-            vid = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("video", {})
-            w_cfg = float(vid.get("width", 1920))
-            h_cfg = float(vid.get("height", 1080))
-            if w_cfg > 0 and h_cfg > 0:
-                expected_aspect = w_cfg / h_cfg
-        except Exception:
-            pass
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
+
+    expected_aspect = 16.0 / 9.0
+    vid = cfg.get("video", {})
+    try:
+        w_cfg = float(vid.get("width", 1920))
+        h_cfg = float(vid.get("height", 1080))
+        if w_cfg > 0 and h_cfg > 0:
+            expected_aspect = w_cfg / h_cfg
+    except Exception:
+        pass
 
     try:
         from PIL import Image
@@ -393,10 +646,30 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     except Exception as exc:
         return [f"[IMG-DEPS]: Pillow and NumPy are required for --mode images ({exc})"], []
 
-    # Hash all canonical anchor files to catch accidental episode-to-anchor byte duplicates
-    anchor_items = _collect_anchor_files(project_dir)
+    # Collect anchors & run Studio-Isolation check on CHAR_* / PROP_* anchors
+    cast_items, set_items = _collect_anchor_groups(project_dir, ep=ep)
     anchor_sha_map: dict[str, str] = {}
-    for label, ap in anchor_items:
+    for label, ap, meta in cast_items:
+        try:
+            anchor_sha_map[hashlib.sha256(ap.read_bytes()).hexdigest()] = f"{label} ({ap.name})"
+            iso_flag = meta.get("isolatedStudioBg")
+            if iso_flag is not False:
+                with Image.open(ap) as aim:
+                    is_iso, b_std, b_edge = _check_studio_isolation(aim)
+                if not is_iso:
+                    msg = (
+                        f"Anchor {label} ({ap.name}) [ANCHOR-NOT-ISOLATED]: outer 6% perimeter indicates "
+                        f"a cluttered room background (border_std={b_std}, border_edge={b_edge}); "
+                        "mint an isolated neutral studio-backdrop anchor"
+                    )
+                    if iso_flag is True:
+                        errors.append(msg)
+                    else:
+                        warnings.append(msg)
+        except Exception:
+            pass
+
+    for label, ap in set_items:
         try:
             anchor_sha_map[hashlib.sha256(ap.read_bytes()).hexdigest()] = f"{label} ({ap.name})"
         except Exception:
@@ -406,6 +679,10 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     seen_sha_by_scene: dict[int, str] = {}
     seen_phash: list[tuple[int, int]] = []
     scene_sheet_items: list[tuple[str, Path]] = []
+    roi_crop_items: list[tuple[str, Path, tuple[float, float, float, float]]] = []
+
+    # Signal telemetry per mood for Laplacian sharpness & bpp outlier detection
+    mood_metrics: dict[str, list[tuple[int, float, float]]] = {}
 
     for sc in scenes:
         num = int(sc.get("scene", 0))
@@ -420,24 +697,50 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             errors.append(f"Scene {num:02d} [IMG-CORRUPT]: file too small ({len(raw)} bytes)")
             continue
 
-        # Exact duplicate check (across scenes and against anchor library)
         digest = hashlib.sha256(raw).hexdigest()
         if digest in anchor_sha_map:
             warnings.append(
-                f"Scene {num:02d} [IMG-ANCHOR-DUP]: byte-for-byte identical to anchor {anchor_sha_map[digest]} "
-                "(verify an unedited/broken episode frame was not accidentally promoted to assets/style_anchors/)"
+                f"Scene {num:02d} [IMG-ANCHOR-DUP]: byte-for-byte identical to anchor {anchor_sha_map[digest]}"
             )
         if digest in seen_sha:
             errors.append(
-                f"Scene {num:02d} [IMG-DUP-EXACT]: byte-for-byte duplicate of Scene {seen_sha[digest]:02d} "
-                f"(likely accidental double-download)"
+                f"Scene {num:02d} [IMG-DUP-EXACT]: byte-for-byte duplicate of Scene {seen_sha[digest]:02d}"
             )
         else:
             seen_sha[digest] = num
         seen_sha_by_scene[num] = digest
         scene_sheet_items.append((f"S{num:02d}", img_path))
 
-        # Decode, aspect ratio, resolution, blank/clipped check
+        # Gather per-zone inspectionRois + visualSpec.focusRois
+        vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+        zone = str(vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
+        sp_id = str(vs.get("statePlateId") or sc.get("statePlateId") or "").strip() or None
+        zone_info = resolve_zone_info(cfg, zone or None, ep=ep, state_plate_id=sp_id)
+        rois: list[tuple[float, float, float, float]] = []
+        for raw_roi in (zone_info.get("inspectionRois") or []) if zone_info else []:
+            if isinstance(raw_roi, list) and len(raw_roi) == 4:
+                rois.append(tuple(float(v) for v in raw_roi))
+        for raw_roi in (vs.get("focusRois") or []):
+            if isinstance(raw_roi, list) and len(raw_roi) == 4:
+                t = tuple(float(v) for v in raw_roi)
+                if t not in rois:
+                    rois.append(t)
+        if not rois:
+            set_cfg = _resolve_scene_setmap(cfg, sc)
+            regs = set_cfg.get("detailCropRegions") if isinstance(set_cfg, dict) else None
+            if isinstance(regs, list) and regs:
+                if isinstance(regs[0], list):
+                    for r in regs:
+                        if isinstance(r, list) and len(r) == 4:
+                            rois.append(tuple(float(v) for v in r))
+                elif len(regs) == 4:
+                    rois.append(tuple(float(v) for v in regs))
+        if not rois:
+            rois = [(0.06, 0.14, 0.48, 0.56)]
+        for r_idx, box in enumerate(rois, start=1):
+            lbl = f"S{num:02d}" if len(rois) == 1 else f"S{num:02d}-R{r_idx}"
+            roi_crop_items.append((lbl, img_path, box))
+
         try:
             with Image.open(img_path) as im:
                 im.load()
@@ -448,6 +751,16 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                 if abs(aspect - expected_aspect) / expected_aspect > 0.04:
                     errors.append(
                         f"Scene {num:02d} [IMG-ASPECT]: {w}x{h} (aspect {aspect:.2f}, expected ~{expected_aspect:.2f})"
+                    )
+
+                # Resolution-tier sanity (allow native 1K, 1920x1080 crop/downsample, or native 2K)
+                in_1k = (1200 <= w <= 1500 and 680 <= h <= 860)
+                in_fhd = (1880 <= w <= 1960 and 1040 <= h <= 1120)
+                in_2k = (2400 <= w <= 3000 and 1350 <= h <= 1700)
+                if not (in_1k or in_fhd or in_2k) and w >= 1024 and h >= 576:
+                    warnings.append(
+                        f"Scene {num:02d} [IMG-RES-PARITY]: unusual resolution {w}x{h} "
+                        "(expected 1K, 1920x1080, or 2K tier)"
                     )
 
                 gray_arr = np.asarray(im.convert("L"), dtype=np.float32)
@@ -462,23 +775,67 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                     elif bright_frac > 0.85:
                         warnings.append(f"Scene {num:02d} [IMG-BRIGHT]: {bright_frac:.0%} pure-white pixels")
 
+                lap_var = _compute_laplacian_variance(im)
+                bpp = (len(raw) * 8.0) / float(max(w * h, 1))
+                mood_key = str(vs.get("lightingMood") or sc.get("mood") or "default").strip().lower() or "default"
+                mood_metrics.setdefault(mood_key, []).append((num, lap_var, bpp))
+
                 ph = _compute_phash_64(im)
                 for prev_num, prev_ph in seen_phash:
                     dist = _hamming(ph, prev_ph)
                     if dist <= 4 and digest != seen_sha_by_scene.get(prev_num, ""):
                         warnings.append(
                             f"Scene {num:02d} [IMG-DUP-NEAR]: very close visually to Scene {prev_num:02d} "
-                            f"(pHash Hamming={dist}; OK if intentional frame-chained dialogue, otherwise verify)"
+                            f"(pHash Hamming={dist})"
                         )
                         break
                 seen_phash.append((num, ph))
         except Exception as exc:
             errors.append(f"Scene {num:02d} [IMG-CORRUPT]: failed to decode image ({exc})")
 
-    # Auto-render Master Anchor Sheet, High-Res Paginated Contact Sheets (640x360), and Detail Crop Strip
+    # Mood-grouped Laplacian sharpness & bpp outlier gates
+    all_metrics = [item for grp in mood_metrics.values() for item in grp]
+    global_med_lap = statistics.median([m[1] for m in all_metrics]) if len(all_metrics) >= 3 else None
+    global_med_bpp = statistics.median([m[2] for m in all_metrics]) if len(all_metrics) >= 3 else None
+
+    for mood_key, grp in mood_metrics.items():
+        if len(grp) >= 3:
+            med_lap = statistics.median([m[1] for m in grp])
+            med_bpp = statistics.median([m[2] for m in grp])
+        elif global_med_lap is not None and global_med_bpp is not None:
+            med_lap, med_bpp = global_med_lap, global_med_bpp
+        else:
+            continue
+        for num, lap_v, bpp_v in grp:
+            if med_lap > 0 and lap_v < 0.30 * med_lap:
+                errors.append(
+                    f"Scene {num:02d} [IMG-BLUR-OUTLIER]: Laplacian variance {lap_v:.1f} is < 0.30x "
+                    f"mood '{mood_key}' median ({med_lap:.1f}) — likely over-upscaled crop or soft render"
+                )
+            if med_bpp > 0 and bpp_v < 0.45 * med_bpp:
+                errors.append(
+                    f"Scene {num:02d} [IMG-BPP-OUTLIER]: bits-per-pixel {bpp_v:.2f} is < 0.45x "
+                    f"mood '{mood_key}' median ({med_bpp:.2f}) — smeared/low-detail render"
+                )
+
+    # Render split high-res anchor sheets (1024x576), contact sheets, and per-zone multi-ROI detail crops
     ep_dir = project_dir / "episodes" / ep_id
-    if anchor_items:
-        _render_labeled_sheet(anchor_items, ep_dir / "_anchors_sheet.jpg", cols=4, tile_w=512, tile_h=288)
+    if cast_items:
+        _render_labeled_sheet(
+            [(lbl, p) for lbl, p, _ in cast_items],
+            ep_dir / "_anchors_cast.jpg",
+            cols=2,
+            tile_w=1024,
+            tile_h=576,
+        )
+    if set_items:
+        _render_labeled_sheet(
+            set_items,
+            ep_dir / "_anchors_sets.jpg",
+            cols=2,
+            tile_w=1024,
+            tile_h=576,
+        )
     if scene_sheet_items:
         page_size = 16
         for page_idx in range(0, len(scene_sheet_items), page_size):
@@ -488,60 +845,83 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                 _render_labeled_sheet(chunk, ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
             else:
                 _render_labeled_sheet(chunk, ep_dir / f"_contact_sheet_{ep_id}_p{p_num}.jpg", cols=4, tile_w=640, tile_h=360)
-        # Also keep legacy single _contact_sheet_<ep>.jpg at 640x360 for page 1 if paginated
         if len(scene_sheet_items) > page_size:
             _render_labeled_sheet(scene_sheet_items[:page_size], ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
 
-        # Render high-res detail crop strip (supports [x1,y1,x2,y2] or [[x1,y1,x2,y2], ...] in story_config)
-        crop_box = (0.06, 0.14, 0.48, 0.56)
-        if cfg_path.exists():
-            try:
-                cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-                for set_cfg in (cfg_obj.get("setMaps") or {}).values():
-                    regs = (set_cfg or {}).get("detailCropRegions")
-                    if isinstance(regs, list) and regs:
-                        cand = regs[0] if isinstance(regs[0], list) else regs
-                        if isinstance(cand, list) and len(cand) == 4:
-                            crop_box = tuple(float(v) for v in cand)
-                            break
-            except Exception:
-                pass
-        _render_detail_crop_strip(scene_sheet_items, ep_dir / f"_detail_crops_{ep_id}.jpg", crop_box_norm=crop_box)
+        _render_multi_roi_detail_strip(roi_crop_items, ep_dir / f"_detail_crops_{ep_id}.jpg")
+
+    # Auto-emit dynamic story-agnostic expected facts schema (v2)
+    schema_doc = build_expected_facts_schema(project_dir, ep_id, cfg, ep)
+    schema_path = ep_dir / f"_expected_facts_schema_{ep_id}.json"
+    schema_path.parent.mkdir(parents=True, exist_ok=True)
+    schema_path.write_text(json.dumps(schema_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     return errors, warnings
 
 
-def _resolve_scene_invariants(cfg: dict, sc: dict) -> dict:
-    """Resolves roomInvariants for the specific setMap matching a scene's cameraZone/anchors (avoiding multi-set clobber)."""
-    set_maps = cfg.get("setMaps") or {}
-    if not isinstance(set_maps, dict) or not set_maps:
-        return {}
-    zone = str(sc.get("cameraZone") or "").strip()
-    if zone:
-        for set_cfg in set_maps.values():
-            if not isinstance(set_cfg, dict):
-                continue
-            zones = set_cfg.get("cameraZones") or {}
-            plates = set_cfg.get("masterPlates") or {}
-            if (isinstance(zones, dict) and zone in zones) or (isinstance(plates, dict) and zone in plates):
-                inv = set_cfg.get("roomInvariants")
-                return inv if isinstance(inv, dict) else {}
-    # Fallback when project has a single setMap
-    if len(set_maps) == 1:
-        only_cfg = next(iter(set_maps.values()))
-        inv = only_cfg.get("roomInvariants") if isinstance(only_cfg, dict) else None
-        return inv if isinstance(inv, dict) else {}
-    return {}
+def _validate_3d_geometry_block(
+    label: str,
+    f: dict,
+    floorplan: dict | None,
+    camera_zone: str | None,
+    errors: list[str],
+) -> None:
+    """Optional config-driven 3D Spatial Geometry & Camera-Pose validation."""
+    has_fp = isinstance(floorplan, dict) and bool(floorplan)
+    has_any_3d = any(
+        k in f
+        for k in (
+            "geometry_3d_ok",
+            "camera_pose_feasible",
+            "shelf_coplanar_with_anchor_wall",
+            "rear_edge_floor_gap_detected",
+            "prop_facing_vectors_ok",
+        )
+    )
+    if not has_fp and not has_any_3d:
+        return
+
+    for req_bool in ("camera_pose_feasible", "geometry_3d_ok"):
+        if req_bool not in f or not isinstance(f[req_bool], bool):
+            errors.append(f"{label} [FACT-3D-MISSING]: mandatory boolean '{req_bool}' missing or non-bool")
+
+    vis_walls = f.get("visible_walls")
+    if has_fp and camera_zone and isinstance(vis_walls, list):
+        poses = floorplan.get("cameraPoses") or {}
+        pose_cfg = poses.get(camera_zone) if isinstance(poses, dict) else None
+        if isinstance(pose_cfg, dict):
+            occluded = {str(w) for w in (pose_cfg.get("occluded_walls") or [])}
+            leaked = sorted({str(w) for w in vis_walls} & occluded)
+            if leaked:
+                errors.append(
+                    f"{label} [FACT-3D-OCCLUSION]: cameraZone '{camera_zone}' shows occluded wall(s) {leaked}"
+                )
+
+    if f.get("camera_pose_feasible") is False:
+        errors.append(f"{label} [FACT-CAMERA-POSE]: camera_pose_feasible=false")
+    if f.get("shelf_coplanar_with_anchor_wall") is False:
+        errors.append(f"{label} [FACT-COPLANARITY]: shelf_coplanar_with_anchor_wall=false")
+    if f.get("rear_edge_floor_gap_detected") is True:
+        errors.append(f"{label} [FACT-PENINSULA]: rear_edge_floor_gap_detected=true")
+    if f.get("prop_facing_vectors_ok") is False:
+        errors.append(f"{label} [FACT-PROP-NORMAL]: prop_facing_vectors_ok=false")
+    if f.get("geometry_3d_ok") is False:
+        errors.append(f"{label} [FACT-3D-GEOMETRY]: geometry_3d_ok=false")
 
 
 def qa_verify_facts(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     """
-    Fail-closed deterministic validator for episodes/<epXX>/visual_facts.json against story_config.json
-    roomInvariants and character locks. Catches architectural drift with zero LLM hallucination.
+    Fail-closed story-agnostic v6 validator for:
+      1. episodes/<epXX>/visual_facts.json (schemaVersion: 2) against _expected_facts_schema_<epXX>.json
+      2. episodes/<epXX>/alignment_facts.json (schemaVersion: 2) from Gate 2 story-alignment-reviewer
     """
-    ep_path = project_dir / "episodes" / ep_id / "episode.json"
+    ep_dir = project_dir / "episodes" / ep_id
+    ep_path = ep_dir / "episode.json"
     cfg_path = project_dir / "story_config.json"
-    facts_path = project_dir / "episodes" / ep_id / "visual_facts.json"
+    facts_path = ep_dir / "visual_facts.json"
+    align_path = ep_dir / "alignment_facts.json"
+    schema_path = ep_dir / f"_expected_facts_schema_{ep_id}.json"
+
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -559,24 +939,17 @@ def qa_verify_facts(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]
 
     if not isinstance(facts_doc, dict):
         return ["[FACTS-SCHEMA]: visual_facts.json root must be a JSON object"], []
+    if facts_doc.get("schemaVersion") != 2:
+        errors.append(f"[FACTS-SCHEMA]: visual_facts.json must have schemaVersion=2 (got {facts_doc.get('schemaVersion')!r})")
     if facts_doc.get("anchor_sheet_passed") is not True:
         errors.append("[FACTS-ANCHORS]: anchor_sheet_passed must be true in visual_facts.json")
 
-    expected_scenes = {int(sc["scene"]) for sc in ep.get("scenes", []) if "scene" in sc}
-    scene_meta = {int(sc["scene"]): sc for sc in ep.get("scenes", []) if "scene" in sc}
-    scene_facts: dict[int, dict] = {}
-    for item in facts_doc.get("scenes", []) if isinstance(facts_doc.get("scenes"), list) else []:
-        if isinstance(item, dict) and "scene" in item:
-            if not isinstance(item.get("facts"), dict):
-                errors.append(f"Scene {int(item['scene']):02d} [FACTS-SCHEMA]: 'facts' must be a JSON object")
-            else:
-                scene_facts[int(item["scene"])] = item["facts"]
+    if schema_path.exists():
+        expected_schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+    else:
+        expected_schema = build_expected_facts_schema(project_dir, ep_id, cfg, ep)
 
-    missing = sorted(expected_scenes - set(scene_facts.keys()))
-    if missing:
-        errors.append(f"[FACTS-INCOMPLETE]: visual_facts.json omits scenes {missing}")
-
-    # Freshness check against scene images
+    # Freshness check against newest scene image
     max_img_mtime = 0.0
     for sc in ep.get("scenes", []):
         num = int(sc.get("scene", 0))
@@ -586,58 +959,119 @@ def qa_verify_facts(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]
     if max_img_mtime > 0 and facts_path.stat().st_mtime + 2.0 < max_img_mtime:
         errors.append("[FACTS-STALE]: visual_facts.json is older than the newest scene image; re-run continuity-inspector")
 
-    for num in sorted(expected_scenes & set(scene_facts.keys())):
-        f = scene_facts[num]
-        sc = scene_meta.get(num, {})
-        invariants = _resolve_scene_invariants(cfg, sc)
+    # Optional Pass 0 anchor_plates[] 3D validation when floorplan is configured
+    active_plates: dict[str, dict | None] = {}
+    for set_cfg in (cfg.get("setMaps") or {}).values():
+        if isinstance(set_cfg, dict):
+            fp = set_cfg.get("floorplan") if isinstance(set_cfg.get("floorplan"), dict) else None
+            if fp:
+                for zk in set((set_cfg.get("cameraZones") or {}).keys()) | set((set_cfg.get("masterPlates") or {}).keys()):
+                    active_plates[str(zk)] = fp
+    if active_plates:
+        plate_audits = facts_doc.get("anchor_plates")
+        if not isinstance(plate_audits, list) or not plate_audits:
+            errors.append("[FACTS-PLATES-MISSING]: 'anchor_plates' list required in visual_facts.json when floorplan is defined")
+        else:
+            seen_plates = {str(pa["plate"]): pa for pa in plate_audits if isinstance(pa, dict) and pa.get("plate")}
+            missing_plates = sorted(set(active_plates.keys()) - set(seen_plates.keys()))
+            if missing_plates:
+                errors.append(f"[FACTS-PLATES-INCOMPLETE]: anchor_plates omits active plates {missing_plates}")
+            for pk in sorted(set(active_plates.keys()) & set(seen_plates.keys())):
+                _validate_3d_geometry_block(f"Plate '{pk}'", seen_plates[pk], active_plates[pk], pk, errors)
 
-        # Mandatory core physics/silhouette fields (fail closed if omitted!)
-        for req_key in ("grounding_ok", "scale_ok"):
-            if req_key not in f or not isinstance(f[req_key], bool):
-                errors.append(f"Scene {num:02d} [FACTS-MISSING-FIELD]: mandatory boolean '{req_key}' missing or non-bool")
+    # Index visual_facts scenes
+    actual_scenes: dict[int, dict] = {}
+    for item in facts_doc.get("scenes", []) if isinstance(facts_doc.get("scenes"), list) else []:
+        if isinstance(item, dict) and "scene" in item:
+            actual_scenes[int(item["scene"])] = item
 
-        if invariants.get("snowExteriorOnly") is True and f.get("snow_on_interior_sill") is True:
-            errors.append(f"Scene {num:02d} [FACT-SNOW]: snow_on_interior_sill=true violates snowExteriorOnly")
-        if invariants.get("cornerBetweenShelfAndDoor") is False and f.get("corner_between_shelf_and_door") is True:
-            errors.append(f"Scene {num:02d} [FACT-CORNER]: corner_between_shelf_and_door=true violates flat continuous wall")
-        exp_cal = invariants.get("calendarSide")
-        cal_val = f.get("calendar_side")
-        if exp_cal and cal_val not in (None, "not_visible", exp_cal):
-            errors.append(f"Scene {num:02d} [FACT-CALENDAR]: calendar_side='{cal_val}' violates '{exp_cal}'")
-        if invariants.get("upperBookshelfAboveJarShelf") is True and f.get("upper_bookshelf_present") is False:
-            errors.append(f"Scene {num:02d} [FACT-BOOKSHELF]: upper_bookshelf_present=false (use 'cropped_above_frame' if framing excludes top wall)")
-        max_sinks = invariants.get("sinkCount")
-        sink_vis = f.get("sink_count_visible")
-        if isinstance(max_sinks, int) and not isinstance(max_sinks, bool) and isinstance(sink_vis, int) and not isinstance(sink_vis, bool) and sink_vis > max_sinks:
-            errors.append(f"Scene {num:02d} [FACT-SINKS]: sink_count_visible={sink_vis} exceeds sinkCount={max_sinks}")
-        if invariants.get("kitchenTableExists") is False and f.get("kitchen_table_visible") is True:
-            errors.append(f"Scene {num:02d} [FACT-TABLE]: kitchen_table_visible=true violates kitchenTableExists=false")
-        if f.get("big_jar_contents") in ("empty", "star_cookies", "chocolate_chip", "iced_cookies"):
-            errors.append(f"Scene {num:02d} [FACT-BIG-JAR]: big_jar_contents='{f['big_jar_contents']}' violates plain humanoid biscuits lock")
-        if f.get("big_jar_crowd_present") is False and f.get("big_jar_contents") != "not_visible":
-            errors.append(f"Scene {num:02d} [FACT-CROWD]: big_jar_crowd_present=false (background biscuit crowd vanished)")
-        exp_cast = sc.get("expectedContainerCast")
-        if isinstance(exp_cast, list) and exp_cast and f.get("big_jar_contents") != "not_visible":
-            raw_cast = f.get("big_jar_named_cast_present")
-            if not isinstance(raw_cast, list):
-                errors.append(f"Scene {num:02d} [FACT-CAST-SCHEMA]: big_jar_named_cast_present must be a list of character IDs")
-            else:
-                actual_cast = {str(x).lower() for x in raw_cast}
-                missing_cast = [c for c in exp_cast if str(c).lower() not in actual_cast]
-                if missing_cast:
-                    errors.append(f"Scene {num:02d} [FACT-CAST-MISSING]: expected named cast {missing_cast} missing from container")
-        if f.get("radio_visible") is False:
-            errors.append(f"Scene {num:02d} [FACT-RADIO]: radio_visible=false (use 'cropped_out' if framing excludes right shelf)")
-        if f.get("non_verbal_mouth_visible") is True:
-            errors.append(f"Scene {num:02d} [FACT-MOUTH]: non_verbal_mouth_visible=true violates nonVerbal character lock")
-        if f.get("silhouette_lock_ok") is False:
-            errors.append(f"Scene {num:02d} [FACT-SILHOUETTE]: silhouette_lock_ok=false (blocking character anatomy/button/prop violation)")
-        if f.get("grounding_ok") is False:
-            errors.append(f"Scene {num:02d} [FACT-PHYSICS]: grounding_ok=false (floating object or unbraced character)")
-        if f.get("scale_ok") is False or f.get("cat_scale_vs_radio_ok") is False:
-            errors.append(f"Scene {num:02d} [FACT-SCALE]: scale_ok or cat_scale_vs_radio_ok is false")
-        if f.get("shadow_matches_owner") is False:
-            errors.append(f"Scene {num:02d} [FACT-SHADOW]: shadow_matches_owner=false")
+    expected_scene_nums = {int(s["scene"]) for s in expected_schema.get("scenes", [])}
+    missing = sorted(expected_scene_nums - set(actual_scenes.keys()))
+    if missing:
+        errors.append(f"[FACTS-INCOMPLETE]: visual_facts.json omits scenes {missing}")
+
+    for sc_schema in expected_schema.get("scenes", []):
+        num = int(sc_schema["scene"])
+        actual_sc = actual_scenes.get(num)
+        if actual_sc is None:
+            continue
+        checks_map = actual_sc.get("checks")
+        if not isinstance(checks_map, dict):
+            errors.append(f"Scene {num:02d} [FACTS-SCHEMA]: 'checks' must be a JSON object mapping checkId -> {{observation, status}}")
+            continue
+
+        for req in sc_schema.get("checks", []):
+            cid = str(req["id"])
+            sev = str(req.get("severity") or "hard_blocker")
+            allowed_crop = {str(x) for x in (req.get("allowedWhenCropped") or [])}
+            entry = checks_map.get(cid)
+            if not isinstance(entry, dict):
+                errors.append(f"Scene {num:02d} [FACT-MISSING]: missing required check '{cid}'")
+                continue
+            obs = str(entry.get("observation") or "").strip()
+            status = str(entry.get("status") or "").strip().lower()
+            if len(obs) < 8:
+                errors.append(
+                    f"Scene {num:02d} [FACT-NO-OBS]: check '{cid}' requires a concrete observation string (>=8 chars) before status"
+                )
+            if status not in VALID_CHECK_STATUSES:
+                errors.append(
+                    f"Scene {num:02d} [FACT-BAD-STATUS]: check '{cid}' has invalid status '{status}' (valid: {sorted(VALID_CHECK_STATUSES)})"
+                )
+                continue
+
+            if status in ("fail", "uncertain"):
+                msg = f"Scene {num:02d} [FACT-{cid.upper()}]: status='{status}' ({obs})"
+                if sev == "hard_blocker":
+                    errors.append(msg)
+                else:
+                    warnings.append(msg)
+            elif status in ("occluded", "not_applicable"):
+                permitted = (
+                    status in allowed_crop
+                    or ("not_visible" in allowed_crop and status == "occluded")
+                    or ("cropped_out" in allowed_crop and status in ("occluded", "not_applicable"))
+                )
+                if not permitted:
+                    msg = f"Scene {num:02d} [FACT-{cid.upper()}]: status='{status}' is not allowed for this check ({obs})"
+                    if sev == "hard_blocker":
+                        errors.append(msg)
+                    else:
+                        warnings.append(msg)
+
+    # Validate Gate 2 alignment_facts.json (schemaVersion: 2)
+    if not align_path.exists():
+        errors.append(f"[ALIGN-MISSING]: {align_path.name} not found (must be generated by story-alignment-reviewer)")
+    else:
+        try:
+            align_doc = json.loads(align_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            errors.append(f"[ALIGN-PARSE]: failed to parse {align_path.name} ({exc})")
+            align_doc = None
+        if isinstance(align_doc, dict):
+            if align_doc.get("schemaVersion") != 2:
+                errors.append(f"[ALIGN-SCHEMA]: alignment_facts.json must have schemaVersion=2 (got {align_doc.get('schemaVersion')!r})")
+            if max_img_mtime > 0 and align_path.stat().st_mtime + 2.0 < max_img_mtime:
+                errors.append("[ALIGN-STALE]: alignment_facts.json is older than the newest scene image; re-run story-alignment-reviewer")
+            if align_doc.get("passed") is not True:
+                errors.append("[ALIGN-FAILED]: alignment_facts.json reports passed != true")
+            if int(align_doc.get("blocking_count", 0)) != 0:
+                errors.append(f"[ALIGN-BLOCKERS]: alignment_facts.json reports {align_doc.get('blocking_count')} blocking misalignment(s)")
+            a_scenes = {
+                int(s["scene"]): s
+                for s in (align_doc.get("scenes") or [])
+                if isinstance(s, dict) and "scene" in s
+            }
+            missing_a = sorted(expected_scene_nums - set(a_scenes.keys()))
+            if missing_a:
+                errors.append(f"[ALIGN-INCOMPLETE]: alignment_facts.json omits scenes {missing_a}")
+            for snum, srec in sorted(a_scenes.items()):
+                st = str(srec.get("status", "")).strip().lower()
+                sv = str(srec.get("severity", "minor")).strip().lower()
+                if st == "fail" and sv in ("critical", "high", "blocking"):
+                    errors.append(
+                        f"Scene {snum:02d} [ALIGN-FAIL]: {srec.get('observation') or 'blocking story/staging misalignment'}"
+                    )
 
     return errors, warnings
 
@@ -652,19 +1086,13 @@ def _build_audio_preview(
     ep_id: str,
     scene_entries: list[tuple[int, str, Path, float, str]],
 ) -> tuple[Path | None, Path | None, str | None]:
-    """
-    Stitches all episode scene clips into episodes/epXX/audio/_qa_preview.mp3 with a
-    350ms silence + 80ms soft 880Hz chime + 150ms silence boundary cue between scenes,
-    plus _qa_preview_map.json so media-qa-reviewer (Mode A) can audit the full episode
-    in a single read_file call without scene-boundary bleed.
-    """
     if not scene_entries:
         return None, None, None
 
     audio_dir = project_dir / "episodes" / ep_id / "audio"
     preview_mp3 = audio_dir / "_qa_preview.mp3"
     preview_map = audio_dir / "_qa_preview_map.json"
-    sep_dur = 0.58  # 0.35s silence + 0.08s soft 880Hz chime + 0.15s silence
+    sep_dur = 0.58
 
     with tempfile.TemporaryDirectory(prefix="qa_audio_prev_") as tmp_str:
         tmp = Path(tmp_str)
@@ -683,7 +1111,6 @@ def _build_audio_preview(
         concat_lines: list[str] = []
         manifest: list[dict] = []
         cursor = 0.0
-
         for idx, (num, speaker, aud_path, dur, spoken) in enumerate(scene_entries):
             norm_wav = tmp / f"sc_{num:02d}.wav"
             p_norm = _run([
@@ -779,11 +1206,9 @@ def qa_audio(
             errors.append(f"Scene {num:02d} [AUDIO-MISSING]: {aud_rel}")
             continue
 
-        # Use speechText (what generate_audio.py actually speaks), falling back to text
         raw_spoken = (sc.get("speechText") or sc.get("text", "")).strip()
         ref_words = _normalize_words(raw_spoken)
 
-        # 1. Duration & Speaking Rate
         p_dur = _run([
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "csv=p=0", str(aud_path),
@@ -800,23 +1225,21 @@ def qa_audio(
             wps = len(ref_words) / dur
             if wps < 1.25:
                 warnings.append(
-                    f"Scene {num:02d} [AUDIO-SLOW/LOOP]: {len(ref_words)} words in {dur:.1f}s ({wps:.2f} w/s; check for trailing silence or TTS loop)"
+                    f"Scene {num:02d} [AUDIO-SLOW/LOOP]: {len(ref_words)} words in {dur:.1f}s ({wps:.2f} w/s)"
                 )
             elif wps > 5.8:
                 warnings.append(
-                    f"Scene {num:02d} [AUDIO-FAST/CUTOFF]: {len(ref_words)} words in {dur:.1f}s ({wps:.2f} w/s; check for truncated speech)"
+                    f"Scene {num:02d} [AUDIO-FAST/CUTOFF]: {len(ref_words)} words in {dur:.1f}s ({wps:.2f} w/s)"
                 )
 
-        # 2. Volume / Silence / Clipping via FFmpeg volumedetect
         p_vol = _run(["ffmpeg", "-hide_banner", "-i", str(aud_path), "-af", "volumedetect", "-f", "null", "-"])
         m_mean = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", p_vol.stderr)
         m_max = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", p_vol.stderr)
         if m_mean and float(m_mean.group(1)) < -50.0:
             errors.append(f"Scene {num:02d} [AUDIO-SILENT]: mean_volume={m_mean.group(1)} dB")
         if m_max and float(m_max.group(1)) >= -0.05:
-            warnings.append(f"Scene {num:02d} [AUDIO-CLIP]: max_volume={m_max.group(1)} dB (possible clipping)")
+            warnings.append(f"Scene {num:02d} [AUDIO-CLIP]: max_volume={m_max.group(1)} dB")
 
-        # 3. Whisper ASR Round-Trip WER, Literal Emotion-Tag Check, Multi-Word Loop & Length Ratio
         if whisper_model is not None and ref_words:
             pcm_16k = _decode_audio_16k_f32(aud_path)
             segs, _ = whisper_model.transcribe(
@@ -830,7 +1253,6 @@ def qa_audio(
             hyp_text = " ".join(s.text for s in segs).strip()
             hyp_words = _normalize_words(hyp_text)
 
-            # 3a. Literal spoken emotion-tag check (e.g. <gasp> read aloud as "gasp")
             used_tags = set(m.lower() for m in re.findall(r"<([a-zA-Z_]+)>", raw_spoken) if m.lower() in EMOTION_TAGS)
             for tag in used_tags:
                 if hyp_words.count(tag) > ref_words.count(tag):
@@ -838,35 +1260,28 @@ def qa_audio(
                         f"Scene {num:02d} [ASR-TAG-SPOKEN]: emotion tag <{tag}> was spoken literally aloud ('{hyp_text[:70]}')"
                     )
 
-            # 3b. Multi-word n-gram repetition loop check
             loop_phrase = _has_ngram_loop(hyp_words, min_repeats=3)
             if loop_phrase and _has_ngram_loop(ref_words, min_repeats=3) != loop_phrase:
                 errors.append(
                     f"Scene {num:02d} [ASR-LOOP]: repeated TTS loop '{loop_phrase}' detected ('{hyp_text[:70]}')"
                 )
 
-            # 3c. Length-ratio check (catches runaway hallucination or severe truncation)
             if len(ref_words) >= 5:
                 ratio = len(hyp_words) / len(ref_words)
                 if ratio > 2.0 or ratio < 0.35:
                     errors.append(
-                        f"Scene {num:02d} [ASR-LENGTH]: severe word-count mismatch ({len(hyp_words)} vs {len(ref_words)} ref, ratio={ratio:.2f}; asr='{hyp_text[:60]}')"
+                        f"Scene {num:02d} [ASR-LENGTH]: severe word-count mismatch ({len(hyp_words)} vs {len(ref_words)} ref, ratio={ratio:.2f})"
                     )
                 elif ratio > 1.50 or ratio < 0.60:
                     warnings.append(
-                        f"Scene {num:02d} [ASR-LENGTH]: word-count drift ({len(hyp_words)} vs {len(ref_words)} ref, ratio={ratio:.2f}; asr='{hyp_text[:60]}')"
+                        f"Scene {num:02d} [ASR-LENGTH]: word-count drift ({len(hyp_words)} vs {len(ref_words)} ref, ratio={ratio:.2f})"
                     )
 
-            # 3d. Normalized Word Error Rate
             wer = _word_error_rate(ref_words, hyp_words)
             if wer > 0.35:
-                errors.append(
-                    f"Scene {num:02d} [ASR-WER-HIGH]: WER={wer:.0%} (ref='{raw_spoken[:60]}' vs asr='{hyp_text[:60]}')"
-                )
+                errors.append(f"Scene {num:02d} [ASR-WER-HIGH]: WER={wer:.0%} (ref='{raw_spoken[:60]}' vs asr='{hyp_text[:60]}')")
             elif wer > 0.18:
-                warnings.append(
-                    f"Scene {num:02d} [ASR-WER]: WER={wer:.0%} (ref='{raw_spoken[:60]}' vs asr='{hyp_text[:60]}')"
-                )
+                warnings.append(f"Scene {num:02d} [ASR-WER]: WER={wer:.0%} (ref='{raw_spoken[:60]}' vs asr='{hyp_text[:60]}')")
 
     preview_mp3 = None
     if build_preview and preview_entries:
@@ -967,8 +1382,7 @@ def _check_motion_jitter(mp4_path: Path) -> tuple[list[str], list[str]]:
             osc_rate = osc_frames / valid_frames
             if osc_rate > 0.12:
                 errors.append(
-                    f"[VIDEO-JITTER]: high-frequency frame-to-frame shake detected on {osc_rate:.1%} of frames "
-                    f"({osc_frames}/{valid_frames}) — check for zoompan integer shudder!"
+                    f"[VIDEO-JITTER]: high-frequency frame-to-frame shake detected on {osc_rate:.1%} of frames ({osc_frames}/{valid_frames})"
                 )
             elif osc_rate > 0.05:
                 warnings.append(
@@ -1051,8 +1465,8 @@ def main() -> None:
     parser.add_argument("--mode", choices=["images", "verify-facts", "audio", "video", "both", "all"], default="both")
     parser.add_argument("--whisper", dest="use_whisper", action="store_true", default=True, help="Enable local faster-whisper ASR check (default: ON)")
     parser.add_argument("--no-whisper", dest="use_whisper", action="store_false", help="Skip faster-whisper ASR check")
-    parser.add_argument("--whisper-model", default=None, help="faster-whisper model size (default: small.en for English, small otherwise)")
-    parser.add_argument("--no-preview", action="store_true", help="Skip generating concatenated _qa_preview.mp3 for Mode A review")
+    parser.add_argument("--whisper-model", default=None, help="faster-whisper model size")
+    parser.add_argument("--no-preview", action="store_true", help="Skip generating concatenated _qa_preview.mp3")
     parser.add_argument("--no-jitter", action="store_true", help="Skip vidstabdetect motion-jitter scan on video")
     args = parser.parse_args()
 
