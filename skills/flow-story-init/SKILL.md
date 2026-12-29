@@ -40,7 +40,7 @@ This creates:
    - **`visualStyle.promptPrefix`** & **`forbiddenKeywords`**: Pure descriptive style phrase with **zero trademarked studio/franchise names**.
    - **`anchors.characters`**: Every recurring character with `silhouetteLock`, IP-safe `promptAlias`, AND a **`voiceFingerprint`** (`cadence`, `neverSays`, and 1–2 canonical `sampleLines` to prevent homogeneous AI voices).
    - **`anchors.props`**: Every recurring container, vehicle, weapon, or central prop with a `continuityLock`.
-   - **`anchors.locations` & `setMaps`**: Primary day/night sets with `layoutLock`, strict `leftToRight` and `fixedSides` maps, and `colorPalettes` (4–5 HEX codes per mood).
+   - **`anchors.locations` & `setMaps`**: Primary day/night sets with `layoutLock`, strict `leftToRight`, `fixedSides`, `roomInvariants`, **`floorplan`** (2D wall-compass `northWall`/`eastWall`/`southWall`/`westWall` + camera azimuths so `reverse_angle` and `prep_counter` plates are 3D-consistent!), `detailCropRegions` (normalized `[x1,y1,x2,y2]` for auto-zoom QA strips), and `colorPalettes` (4–5 HEX codes per mood).
    - **`audio` & `video`**: Choose an appropriate voice cast and title/accent colors.
 3. **Gate 0 Story Bible Audit (AI/Co-Written Series):** Invoke the **`story-critic`** subagent (using `Model` from `story_config.json -> qualityControl.criticModel`) in **Mode A (Story Bible Audit)** to check for filler episodes, a mandatory foreshadowed finale plot twist, broken clue payoffs, or weak voice contrast before locking anchors. Fix any Blocking defects, then show the Story Bible + `story_config.json` summary to the user for quick confirmation.
 
@@ -56,15 +56,15 @@ Delegate to the `browser` subagent (`Model: "flash"`), using **language-independ
      python "<plugin_dir>/scripts/flow_workspace.py" "<project_dir>" set-production "<SEASON_URL>" --season <N>
      ```
    - **Hard Invariant:** NEVER generate episode scenes inside `00-LIB`. Keep `00-LIB` strictly for canonical Characters, Key Props, and Master Set Plates (~10–25 items across all seasons).
-2. **Characters & Key Props (inside `00-LIB`):** Generate 1 clean isolated anchor image for each **Character** and **Key Prop** in `story_config.json`. Register them permanently in Google Flow's **Characters** tab (`+` menu → Create Character → Add from project) using consequent ASCII names:
-   - Characters: `CHAR_<Name>` (e.g., `CHAR_Steve_v2`, `CHAR_Crumb`)
+2. **Characters & Key Props (inside `00-LIB`):** Generate 1 clean **isolated** anchor image on a neutral background for each **Character** and **Key Prop** in `story_config.json` (**NEVER** point a `characters[*].localImage` at a full-room action shot). Register them permanently in Google Flow's **Characters** tab (`+` menu → Create Character → Add from project) using consequent ASCII names:
+   - Characters: `CHAR_<Name>` (e.g., `CHAR_Steve_v2`, `CHAR_Crumb`, `CHAR_Aunt_Clara`)
    - Key Props: `PROP_<Name>` (e.g., `PROP_Glass_Jar`)
-3. **Multi-Angle Empty Master Set Plates (inside `00-LIB`, Zero Characters):** For each primary location, generate **3–4 empty, character-free Master Set Plates** derived from the same master establishing shot (so every background prop — calendars, radios, doors, windows — stays locked in exact position):
-   - **Wide Establishing (Day & Night):** Full room/shelf showing the complete `leftToRight` blueprint.
-   - **Medium Action Plate:** Tighter mid-shot derived from the Wide plate (background props outside the crop stay cleanly off-frame).
-   - **Reverse Angle Plate:** Looking *out* from the main shelf/area toward the opposite wall/window (prevents duplicate shelves appearing behind characters!).
-   - **Rename & Favorite Every Plate:** Immediately use the card's **Rename** action to name each plate `PLATE_S<NN>_<Location>_<Variant>` (e.g., `PLATE_S01_Kitchen_Day_2Jar`) and mark it **Favorite** (star/heart action) so it floats to the top when sorted by Favorites in the `+` Assets/Ingredients picker.
-4. Visually inspect every anchor and Master Set Plate via `read_file` to verify zero unwanted traits or duplicate props. Delete only failed generation error cards (`Failed` / localized equivalent).
+3. **Pixel-Aligned Multi-Angle Empty Master Set Plates (inside `00-LIB`, Zero Characters):** For each primary location, generate **3–5 empty, character-free Master Set Plates** derived from the **same** master establishing shot (re-light Day ↔ Night from one master so walls, shelf height, upper shelves, calendars, radios, doors, sinks, and windows stay 100% pixel-aligned):
+   - **Wide Establishing (Day & Night):** Full room/shelf showing the complete `leftToRight` blueprint and `roomInvariants`.
+   - **Medium Action Plate (Day & Night):** Tighter mid-shot derived directly from the Wide plate (preserving populated neighboring containers and upper-shelf edges).
+   - **Reverse Angle Plate (Day & Night):** Looking *out* from the main shelf/area toward the opposite wall/window/doorway (prevents hallucinated backgrounds or duplicate sinks!).
+   - **Rename & Favorite Every Plate:** Immediately use the card's **Rename** action to name each plate `PLATE_S<NN>_<Location>_<Variant>` and mark it **Favorite** so it floats to the top in the `+` Assets/Ingredients picker.
+4. **Mandatory Pass 0 Cross-Anchor Sheet Audit (BEFORE Episode 1):** Visually inspect all anchors and Master Set Plates side-by-side (`MediaResolution: "medium"`) to verify zero contradictions between Day/Night/Medium/Reverse plates, zero impossible physics (e.g. indoor snow on windowsills), and zero unwanted traits. Never promote an unverified episode generation into `assets/style_anchors/`. Delete only failed generation error cards (`Failed` / localized equivalent).
 5. **Browser Sandbox Handoff:** Copy downloaded anchor images from the `browser` subagent's download sandbox into `<project_dir>/assets/anchors/` and record their paths + canonical `flowName`s in `story_config.json` (`anchors` and `setMaps.*.masterPlates`). Whenever uploading a local file to Google Flow via `browser`, first stage it under `<Artifact Directory Path>/browser_sandbox/uploads/<filename>` (cleared automatically after each turn).
 
 ## Step 4B — Voice Casting: Default Orpheus Presets vs. Custom Voice Anchors (User Choice!)

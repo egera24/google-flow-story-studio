@@ -174,8 +174,9 @@ def lint_episode(
                 except Exception:
                     pass
 
-    # Collect configured anchor IDs, promptAliases, and non-verbal characters
+    # Collect configured anchor IDs, location IDs, promptAliases, and non-verbal characters
     known_anchors: set[str] = set()
+    location_ids: set[str] = set()
     non_verbal_ids: set[str] = set()
     char_aliases: list[tuple[str, str]] = []
     for group in ("characters", "props", "locations"):
@@ -183,6 +184,8 @@ def lint_episode(
             aid = item.get("id")
             if aid:
                 known_anchors.add(aid)
+                if group == "locations":
+                    location_ids.add(aid)
                 if group == "characters":
                     if item.get("nonVerbal") is True:
                         non_verbal_ids.add(aid.lower())
@@ -190,12 +193,23 @@ def lint_episode(
                     if alias and len(alias) >= 6:
                         char_aliases.append((aid, alias))
 
-    # Collect fixed left/right room geography locks from setMaps
+    # Collect fixed left/right room geography locks, cameraZones, masterPlates, and roomInvariants from setMaps
     fixed_sides: dict[str, str] = {}
+    known_plates: set[str] = set()
+    known_zones: set[str] = set()
+    room_invariants: dict = {}
     for set_cfg in cfg.get("setMaps", {}).values():
+        if not isinstance(set_cfg, dict):
+            continue
         for prop_key, side in set_cfg.get("fixedSides", {}).items():
             if side in ("left", "right"):
                 fixed_sides[prop_key.lower().replace("_", " ")] = side
+        for pk in (set_cfg.get("masterPlates") or {}).keys():
+            known_plates.add(str(pk))
+        for zk in (set_cfg.get("cameraZones") or {}).keys():
+            known_zones.add(str(zk))
+        if isinstance(set_cfg.get("roomInvariants"), dict):
+            room_invariants.update(set_cfg["roomInvariants"])
 
     scenes = ep.get("scenes", [])
     if not scenes:
@@ -273,8 +287,13 @@ def lint_episode(
                     f"(limit {max_words_per_scene}; consider splitting to keep 3-6s animatic visual beats)"
                 )
 
-        # 2. Prompt IP-Safety & Style Checks (if prompt is present in episode.json)
-        if prompt:
+        # 2. Prompt IP-Safety, Style & Room-Invariant Checks (REQUIRED on every scene)
+        if not str(prompt or "").strip():
+            errors.append(
+                f"Scene {num:02d} [PROMPT-MISSING]: missing 'prompt' field in episode.json "
+                "(prompts are mandatory so pre-flight IP, geography, and invariant checks cannot silently skip)"
+            )
+        else:
             p_low = prompt.lower()
             for kw in forbidden:
                 if re.search(rf"\b{re.escape(kw)}\b", p_low):
@@ -304,6 +323,25 @@ def lint_episode(
                         f"but setMaps locks it to '{expected_side}'"
                     )
 
+            # Check architectural roomInvariants contradictions in prompt text (ignoring explicit negations like "no kitchen table")
+            if room_invariants.get("kitchenTableExists") is False:
+                if re.search(r"(?<!\bno )(?<!\bzero )(?<!\bwithout )(?<!\bwithout a )\b(?:kitchen|dining|wooden)\s+table\b", p_low):
+                    errors.append(
+                        f"Scene {num:02d} [SET-INVARIANT]: prompt mentions a table, but setMaps.roomInvariants.kitchenTableExists is false"
+                    )
+            if room_invariants.get("snowExteriorOnly") is True:
+                if re.search(r"(?<!\bno )(?<!\bzero )(?<!\bwithout )\bsnow\s+(?:on|along)\s+(?:the\s+)?(?:inner|inside|interior)\s+(?:window\s*)?sill\b", p_low):
+                    errors.append(
+                        f"Scene {num:02d} [SET-INVARIANT]: prompt puts snow on interior sill, but snowExteriorOnly is true"
+                    )
+
+            # Flag known Google Flow third-party IP-filter triggers (single-frame edit phrasing or tight night closeups)
+            if re.match(r"^\s*edit\s+the\s+attached\b", p_low):
+                warnings.append(
+                    f"Scene {num:02d} [FLOW-IP-RISK]: prompt starts with 'Edit the attached...' "
+                    "(high Google Flow 3rd-party IP block rate ~80%; use full style prefix + Wide Master Plate)"
+                )
+
             # Check for excessive ALL-CAPS emphasis in prompts (known to spike IP filters)
             caps_tokens = [
                 m.group(0)
@@ -317,10 +355,7 @@ def lint_episode(
                 )
 
             # Cross-check character promptAliases referenced in prompt against declared anchors
-            if anchors is None:
-                if known_anchors:
-                    warnings.append(f"Scene {num:02d} [ANCHORS]: scene has a prompt but omits 'anchors' list")
-            elif isinstance(anchors, list):
+            if isinstance(anchors, list):
                 anchor_set = set(anchors)
                 for char_id, alias in char_aliases:
                     if alias in p_low and char_id not in anchor_set:
@@ -329,17 +364,32 @@ def lint_episode(
                             f"but '{char_id}' is not listed in scene anchors"
                         )
 
-        # 3. Anchor Attachment Validation (if scene declares anchors)
-        if anchors is not None:
-            if not isinstance(anchors, list) or len(anchors) == 0:
-                warnings.append(f"Scene {num:02d} [ANCHORS]: empty anchors list")
-            else:
-                for aid in anchors:
-                    if known_anchors and aid not in known_anchors:
-                        errors.append(
-                            f"Scene {num:02d} [ANCHORS]: unknown anchor id '{aid}' "
-                            f"(not defined in story_config.json)"
-                        )
+        # 3. Anchor & CameraZone Plate Attachment Validation (REQUIRED on every scene)
+        camera_zone = str(sc.get("cameraZone", "") or "").strip()
+        if camera_zone and (known_zones or known_plates):
+            valid_zones = known_zones | known_plates
+            if camera_zone not in valid_zones:
+                errors.append(
+                    f"Scene {num:02d} [CAMERA-ZONE]: unknown cameraZone '{camera_zone}' "
+                    f"(valid: {', '.join(sorted(valid_zones))})"
+                )
+
+        if not isinstance(anchors, list) or len(anchors) == 0:
+            errors.append(
+                f"Scene {num:02d} [ANCHORS-MISSING]: missing or empty 'anchors' list in episode.json"
+            )
+        else:
+            for aid in anchors:
+                if known_anchors and aid not in known_anchors:
+                    errors.append(
+                        f"Scene {num:02d} [ANCHORS]: unknown anchor id '{aid}' "
+                        f"(not defined in story_config.json)"
+                    )
+            if (location_ids or known_zones or known_plates) and not camera_zone and not (set(anchors) & location_ids):
+                errors.append(
+                    f"Scene {num:02d} [ANCHORS-NO-PLATE]: scene has neither 'cameraZone' nor a location/set plate anchor "
+                    f"(bare character+prop generation drifts room geometry)"
+                )
 
     # Episode-level dialogue ratio check (for multi-character casts, AI/co-written only)
     if not is_user_written and has_multi_cast and len(scenes) >= 8:

@@ -259,6 +259,118 @@ def load_ledger(project_dir: Path, ep_id: str) -> dict:
     return {"episode": ep_id, "gates": {}}
 
 
+def _strict_nonneg_int(val, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"Cannot record visual_qc PASS: '{field}' must be a non-negative integer (got {val!r})")
+    return val
+
+
+def _validate_visual_qc_evidence(
+    project_dir: Path,
+    ep_id: str,
+    qc_json_path: str | None = None,
+    report_path: str | None = None,
+) -> dict:
+    """
+    Fail-closed validator for visual_qc --pass.
+    Refuses stale, incomplete, or failing QC reports by requiring a machine-readable
+    visual_qc_result.json covering 100% of episode.json scenes with 0 critical/high/schema
+    defects, anchor_sheet_passed == True, and timestamp >= newest scene image mtime.
+    """
+    _, ep = _load_episode(project_dir, ep_id)
+    if not ep or not ep.get("scenes"):
+        raise ValueError(f"Cannot record visual_qc PASS: missing or empty episode.json for {ep_id}")
+
+    expected_scenes = {int(sc["scene"]) for sc in ep["scenes"] if "scene" in sc}
+    max_img_mtime = 0.0
+    for sc in ep["scenes"]:
+        num = int(sc.get("scene", 0))
+        img_rel = sc.get("image", f"episodes/{ep_id}/images/scene_{num:02d}.jpg")
+        img_p = project_dir / img_rel
+        if not img_p.exists():
+            raise ValueError(f"Cannot record visual_qc PASS: missing scene image {img_rel}")
+        max_img_mtime = max(max_img_mtime, img_p.stat().st_mtime)
+
+    jp = Path(qc_json_path) if qc_json_path else (project_dir / "episodes" / ep_id / "visual_qc_result.json")
+    if not jp.is_absolute():
+        jp = project_dir / jp
+    if not jp.exists():
+        raise ValueError(
+            f"Cannot record visual_qc PASS: missing machine-readable QC manifest {jp}. "
+            "Run continuity-inspector + qa_media.py --mode verify-facts to generate visual_qc_result.json."
+        )
+    qc_data = json.loads(jp.read_text(encoding="utf-8-sig"))
+    if not isinstance(qc_data, dict):
+        raise ValueError(f"Cannot record visual_qc PASS: {jp.name} must be a JSON object")
+
+    critical = _strict_nonneg_int(qc_data.get("critical_count"), "critical_count")
+    high = _strict_nonneg_int(qc_data.get("high_count"), "high_count")
+    schema_v = _strict_nonneg_int(qc_data.get("schema_violations"), "schema_violations")
+    sil_v = _strict_nonneg_int(qc_data.get("minor_silhouette_violations"), "minor_silhouette_violations")
+    if critical != 0 or high != 0 or schema_v != 0 or sil_v != 0:
+        raise ValueError(
+            f"Cannot record visual_qc PASS: defects remain "
+            f"(critical={critical}, high={high}, schema_violations={schema_v}, silhouette_violations={sil_v})"
+        )
+    if qc_data.get("anchor_sheet_passed") is not True:
+        raise ValueError("Cannot record visual_qc PASS: anchor_sheet_passed must be true in visual_qc_result.json")
+
+    # Provenance & dual-gate enforcement: block self-certification and skipped Gate 2
+    uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+    g1_id = str(qc_data.get("gate1_auditor_id", "") or "").strip()
+    g1_model = str(qc_data.get("gate1_model", "") or "").strip()
+    g2_passed = qc_data.get("gate2_passed")
+    g2_id = str(qc_data.get("gate2_auditor_id", "") or "").strip()
+    if not uuid_re.match(g1_id):
+        raise ValueError(
+            "Cannot record visual_qc PASS: missing valid UUID 'gate1_auditor_id' in visual_qc_result.json "
+            "(visual_qc_result.json must be produced from an independent continuity-inspector subagent run, not self-written)"
+        )
+    if not g1_model:
+        raise ValueError("Cannot record visual_qc PASS: missing 'gate1_model' in visual_qc_result.json")
+    if g2_passed is not True or not uuid_re.match(g2_id):
+        raise ValueError(
+            "Cannot record visual_qc PASS: Gate 2 (story-alignment-reviewer) must pass with a valid UUID 'gate2_auditor_id' "
+            "and 'gate2_passed': true in visual_qc_result.json"
+        )
+    if g1_id.lower() == g2_id.lower():
+        raise ValueError("Cannot record visual_qc PASS: gate1_auditor_id and gate2_auditor_id must be distinct subagent runs")
+
+    audited_raw = qc_data.get("audited_scenes")
+    if not isinstance(audited_raw, list):
+        raise ValueError("Cannot record visual_qc PASS: 'audited_scenes' must be a list of scene numbers")
+    audited = {int(s) for s in audited_raw if not isinstance(s, bool)}
+    missing_scenes = sorted(expected_scenes - audited)
+    if missing_scenes:
+        raise ValueError(
+            f"Cannot record visual_qc PASS: visual_qc_result.json omits scenes {missing_scenes} "
+            f"(audited {len(audited)}/{len(expected_scenes)})"
+        )
+
+    # Freshness check: QC manifest (and optional markdown report) must not predate newest scene image
+    if jp.stat().st_mtime + 2.0 < max_img_mtime:
+        raise ValueError(
+            f"Cannot record visual_qc PASS: {jp.name} is STALE (older than newest scene image). Re-run visual QC."
+        )
+    if report_path:
+        rp = Path(report_path)
+        if not rp.is_absolute():
+            rp = project_dir / rp
+        if rp.exists() and rp.stat().st_mtime + 2.0 < max_img_mtime:
+            raise ValueError(
+                f"Cannot record visual_qc PASS: report {rp.name} is STALE (older than newest scene image). Re-run visual QC."
+            )
+
+    return {
+        "qc_json": str(jp.relative_to(project_dir).as_posix()) if jp.is_relative_to(project_dir) else str(jp),
+        "qc_json_sha256": _sha256_file(jp),
+        "audited_count": len(audited),
+        "gate1_auditor_id": g1_id,
+        "gate1_model": g1_model,
+        "gate2_auditor_id": g2_id,
+    }
+
+
 def record_gate(
     project_dir: Path,
     ep_id: str,
@@ -266,7 +378,14 @@ def record_gate(
     passed: bool,
     details: str = "",
     report_path: str | None = None,
+    qc_json_path: str | None = None,
 ) -> Path:
+    qc_meta: dict = {}
+    if gate_name == "visual_qc" and passed:
+        qc_meta = _validate_visual_qc_evidence(
+            project_dir, ep_id, qc_json_path=qc_json_path, report_path=report_path
+        )
+
     data = load_ledger(project_dir, ep_id)
     deps = GATE_DEPENDENCIES.get(gate_name, ("script",))
     cur = compute_all_hashes(project_dir, ep_id)
@@ -278,6 +397,7 @@ def record_gate(
         "hashes": recorded_hashes,
         "details": details,
     }
+    entry.update(qc_meta)
     if report_path:
         rp = Path(report_path)
         if not rp.is_absolute():
@@ -342,6 +462,7 @@ def main() -> None:
     grp.add_argument("--fail", dest="passed", action="store_false")
     p_rec.add_argument("--details", default="", help="Optional short summary")
     p_rec.add_argument("--report", default=None, help="Optional path to saved QC report markdown to hash as evidence")
+    p_rec.add_argument("--qc-json", default=None, help="Path to machine-readable visual_qc_result.json (required for visual_qc --pass)")
 
     p_chk = sub.add_parser("check", help="Verify all required gates for a pipeline stage")
     p_chk.add_argument("--stage", choices=sorted(STAGE_REQUIREMENTS.keys()), default="export")
@@ -350,7 +471,19 @@ def main() -> None:
     project_dir = Path(args.project_dir).resolve()
 
     if args.cmd == "record":
-        out = record_gate(project_dir, args.episode, args.gate, args.passed, args.details, report_path=args.report)
+        try:
+            out = record_gate(
+                project_dir,
+                args.episode,
+                args.gate,
+                args.passed,
+                args.details,
+                report_path=args.report,
+                qc_json_path=args.qc_json,
+            )
+        except (ValueError, FileNotFoundError, TypeError, json.JSONDecodeError) as exc:
+            print(f"[GATE-LEDGER BLOCKED] {exc}")
+            sys.exit(1)
         status = "PASS" if args.passed else "FAIL"
         print(f"[GATE-LEDGER] Recorded {args.gate}={status} in {out}")
         sys.exit(0)

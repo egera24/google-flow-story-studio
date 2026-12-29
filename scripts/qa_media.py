@@ -256,6 +256,114 @@ def _hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
+def _render_detail_crop_strip(
+    items: list[tuple[str, Path]],
+    out_path: Path,
+    crop_box_norm: tuple[float, float, float, float] = (0.06, 0.14, 0.48, 0.56),
+    cols: int = 4,
+    tile_w: int = 480,
+    tile_h: int = 270,
+) -> Path | None:
+    """Renders an aspect-preserving high-res cropped detail strip so tiny defects (e.g. 3px mouths) are obvious."""
+    if not items:
+        return None
+    from PIL import Image, ImageDraw
+
+    x1n, y1n, x2n, y2n = crop_box_norm
+    if not (0.0 <= x1n < x2n <= 1.0 and 0.0 <= y1n < y2n <= 1.0):
+        x1n, y1n, x2n, y2n = (0.06, 0.14, 0.48, 0.56)
+    rows = math.ceil(len(items) / cols)
+    pad = 8
+    sheet = Image.new("RGB", (cols * tile_w + (cols + 1) * pad, rows * tile_h + (rows + 1) * pad), (18, 18, 22))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (label, p) in enumerate(items):
+        r, c = divmod(idx, cols)
+        x0 = pad + c * (tile_w + pad)
+        y0 = pad + r * (tile_h + pad)
+        try:
+            with Image.open(p) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                cx1, cy1, cx2, cy2 = int(w * x1n), int(h * y1n), max(int(w * x1n) + 1, int(w * x2n)), max(int(h * y1n) + 1, int(h * y2n))
+                cropped = rgb.crop((cx1, cy1, cx2, cy2))
+                cropped.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
+                ox = x0 + (tile_w - cropped.width) // 2
+                oy = y0 + (tile_h - cropped.height) // 2
+                sheet.paste(cropped, (ox, oy))
+        except Exception:
+            draw.rectangle([x0, y0, x0 + tile_w, y0 + tile_h], fill=(80, 20, 20))
+        badge_w = min(tile_w, max(64, len(label) * 7 + 16))
+        draw.rectangle([x0, y0, x0 + badge_w, y0 + 22], fill=(0, 0, 0))
+        draw.text((x0 + 6, y0 + 5), label, fill=(130, 245, 220))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, format="JPEG", quality=90)
+    return out_path
+
+
+def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: int = 4, tile_w: int = 640, tile_h: int = 360) -> Path | None:
+    """Renders a labeled contact sheet JPEG from (label, image_path) pairs for fast bird's-eye VLM review."""
+    if not items:
+        return None
+    from PIL import Image, ImageDraw
+
+    rows = math.ceil(len(items) / cols)
+    pad = 8
+    canvas_w = cols * tile_w + (cols + 1) * pad
+    canvas_h = rows * tile_h + (rows + 1) * pad
+    sheet = Image.new("RGB", (canvas_w, canvas_h), (18, 18, 22))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (label, p) in enumerate(items):
+        r, c = divmod(idx, cols)
+        x0 = pad + c * (tile_w + pad)
+        y0 = pad + r * (tile_h + pad)
+        try:
+            with Image.open(p) as im:
+                thumb = im.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                sheet.paste(thumb, (x0, y0))
+        except Exception:
+            draw.rectangle([x0, y0, x0 + tile_w, y0 + tile_h], fill=(80, 20, 20))
+        # Burn high-contrast label badge in top-left corner
+        badge_w = min(tile_w, max(64, len(label) * 7 + 16))
+        draw.rectangle([x0, y0, x0 + badge_w, y0 + 22], fill=(0, 0, 0))
+        draw.text((x0 + 6, y0 + 5), label, fill=(255, 240, 120))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, format="JPEG", quality=88)
+    return out_path
+
+
+def _collect_anchor_files(project_dir: Path) -> list[tuple[str, Path]]:
+    cfg_path = project_dir / "story_config.json"
+    if not cfg_path.exists():
+        return []
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+    seen: set[Path] = set()
+    out: list[tuple[str, Path]] = []
+    for group in ("characters", "props", "locations"):
+        for item in cfg.get("anchors", {}).get(group, []):
+            rel = item.get("localImage")
+            if rel:
+                p = (project_dir / rel).resolve()
+                if p.exists() and p not in seen:
+                    seen.add(p)
+                    out.append((f"{group[:4].upper()}:{item.get('id', p.stem)}", p))
+    for set_name, set_cfg in (cfg.get("setMaps") or {}).items():
+        if isinstance(set_cfg, dict):
+            for pk, rel in (set_cfg.get("masterPlates") or {}).items():
+                if rel:
+                    p = (project_dir / rel).resolve()
+                    if p.exists() and p not in seen:
+                        seen.add(p)
+                        out.append((f"PLATE:{pk}", p))
+    return out
+
+
 def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     """Deterministic zero-AI pre-check on downloaded episode images before Gates 1 & 2."""
     ep_path = project_dir / "episodes" / ep_id / "episode.json"
@@ -285,9 +393,19 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     except Exception as exc:
         return [f"[IMG-DEPS]: Pillow and NumPy are required for --mode images ({exc})"], []
 
+    # Hash all canonical anchor files to catch accidental episode-to-anchor byte duplicates
+    anchor_items = _collect_anchor_files(project_dir)
+    anchor_sha_map: dict[str, str] = {}
+    for label, ap in anchor_items:
+        try:
+            anchor_sha_map[hashlib.sha256(ap.read_bytes()).hexdigest()] = f"{label} ({ap.name})"
+        except Exception:
+            pass
+
     seen_sha: dict[str, int] = {}
     seen_sha_by_scene: dict[int, str] = {}
     seen_phash: list[tuple[int, int]] = []
+    scene_sheet_items: list[tuple[str, Path]] = []
 
     for sc in scenes:
         num = int(sc.get("scene", 0))
@@ -302,8 +420,13 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             errors.append(f"Scene {num:02d} [IMG-CORRUPT]: file too small ({len(raw)} bytes)")
             continue
 
-        # Exact duplicate check
+        # Exact duplicate check (across scenes and against anchor library)
         digest = hashlib.sha256(raw).hexdigest()
+        if digest in anchor_sha_map:
+            warnings.append(
+                f"Scene {num:02d} [IMG-ANCHOR-DUP]: byte-for-byte identical to anchor {anchor_sha_map[digest]} "
+                "(verify an unedited/broken episode frame was not accidentally promoted to assets/style_anchors/)"
+            )
         if digest in seen_sha:
             errors.append(
                 f"Scene {num:02d} [IMG-DUP-EXACT]: byte-for-byte duplicate of Scene {seen_sha[digest]:02d} "
@@ -312,6 +435,7 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         else:
             seen_sha[digest] = num
         seen_sha_by_scene[num] = digest
+        scene_sheet_items.append((f"S{num:02d}", img_path))
 
         # Decode, aspect ratio, resolution, blank/clipped check
         try:
@@ -350,6 +474,170 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                 seen_phash.append((num, ph))
         except Exception as exc:
             errors.append(f"Scene {num:02d} [IMG-CORRUPT]: failed to decode image ({exc})")
+
+    # Auto-render Master Anchor Sheet, High-Res Paginated Contact Sheets (640x360), and Detail Crop Strip
+    ep_dir = project_dir / "episodes" / ep_id
+    if anchor_items:
+        _render_labeled_sheet(anchor_items, ep_dir / "_anchors_sheet.jpg", cols=4, tile_w=512, tile_h=288)
+    if scene_sheet_items:
+        page_size = 16
+        for page_idx in range(0, len(scene_sheet_items), page_size):
+            chunk = scene_sheet_items[page_idx : page_idx + page_size]
+            p_num = (page_idx // page_size) + 1
+            if len(scene_sheet_items) <= page_size:
+                _render_labeled_sheet(chunk, ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
+            else:
+                _render_labeled_sheet(chunk, ep_dir / f"_contact_sheet_{ep_id}_p{p_num}.jpg", cols=4, tile_w=640, tile_h=360)
+        # Also keep legacy single _contact_sheet_<ep>.jpg at 640x360 for page 1 if paginated
+        if len(scene_sheet_items) > page_size:
+            _render_labeled_sheet(scene_sheet_items[:page_size], ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
+
+        # Render high-res detail crop strip (supports [x1,y1,x2,y2] or [[x1,y1,x2,y2], ...] in story_config)
+        crop_box = (0.06, 0.14, 0.48, 0.56)
+        if cfg_path.exists():
+            try:
+                cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                for set_cfg in (cfg_obj.get("setMaps") or {}).values():
+                    regs = (set_cfg or {}).get("detailCropRegions")
+                    if isinstance(regs, list) and regs:
+                        cand = regs[0] if isinstance(regs[0], list) else regs
+                        if isinstance(cand, list) and len(cand) == 4:
+                            crop_box = tuple(float(v) for v in cand)
+                            break
+            except Exception:
+                pass
+        _render_detail_crop_strip(scene_sheet_items, ep_dir / f"_detail_crops_{ep_id}.jpg", crop_box_norm=crop_box)
+
+    return errors, warnings
+
+
+def _resolve_scene_invariants(cfg: dict, sc: dict) -> dict:
+    """Resolves roomInvariants for the specific setMap matching a scene's cameraZone/anchors (avoiding multi-set clobber)."""
+    set_maps = cfg.get("setMaps") or {}
+    if not isinstance(set_maps, dict) or not set_maps:
+        return {}
+    zone = str(sc.get("cameraZone") or "").strip()
+    if zone:
+        for set_cfg in set_maps.values():
+            if not isinstance(set_cfg, dict):
+                continue
+            zones = set_cfg.get("cameraZones") or {}
+            plates = set_cfg.get("masterPlates") or {}
+            if (isinstance(zones, dict) and zone in zones) or (isinstance(plates, dict) and zone in plates):
+                inv = set_cfg.get("roomInvariants")
+                return inv if isinstance(inv, dict) else {}
+    # Fallback when project has a single setMap
+    if len(set_maps) == 1:
+        only_cfg = next(iter(set_maps.values()))
+        inv = only_cfg.get("roomInvariants") if isinstance(only_cfg, dict) else None
+        return inv if isinstance(inv, dict) else {}
+    return {}
+
+
+def qa_verify_facts(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
+    """
+    Fail-closed deterministic validator for episodes/<epXX>/visual_facts.json against story_config.json
+    roomInvariants and character locks. Catches architectural drift with zero LLM hallucination.
+    """
+    ep_path = project_dir / "episodes" / ep_id / "episode.json"
+    cfg_path = project_dir / "story_config.json"
+    facts_path = project_dir / "episodes" / ep_id / "visual_facts.json"
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not ep_path.exists():
+        return [f"Missing {ep_path}"], []
+    if not facts_path.exists():
+        return [f"[FACTS-MISSING]: {facts_path} not found (must be generated by continuity-inspector)"], []
+
+    try:
+        ep = json.loads(ep_path.read_text(encoding="utf-8-sig"))
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
+        facts_doc = json.loads(facts_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return [f"[FACTS-PARSE]: failed to parse JSON ({exc})"], []
+
+    if not isinstance(facts_doc, dict):
+        return ["[FACTS-SCHEMA]: visual_facts.json root must be a JSON object"], []
+    if facts_doc.get("anchor_sheet_passed") is not True:
+        errors.append("[FACTS-ANCHORS]: anchor_sheet_passed must be true in visual_facts.json")
+
+    expected_scenes = {int(sc["scene"]) for sc in ep.get("scenes", []) if "scene" in sc}
+    scene_meta = {int(sc["scene"]): sc for sc in ep.get("scenes", []) if "scene" in sc}
+    scene_facts: dict[int, dict] = {}
+    for item in facts_doc.get("scenes", []) if isinstance(facts_doc.get("scenes"), list) else []:
+        if isinstance(item, dict) and "scene" in item:
+            if not isinstance(item.get("facts"), dict):
+                errors.append(f"Scene {int(item['scene']):02d} [FACTS-SCHEMA]: 'facts' must be a JSON object")
+            else:
+                scene_facts[int(item["scene"])] = item["facts"]
+
+    missing = sorted(expected_scenes - set(scene_facts.keys()))
+    if missing:
+        errors.append(f"[FACTS-INCOMPLETE]: visual_facts.json omits scenes {missing}")
+
+    # Freshness check against scene images
+    max_img_mtime = 0.0
+    for sc in ep.get("scenes", []):
+        num = int(sc.get("scene", 0))
+        ip = project_dir / sc.get("image", f"episodes/{ep_id}/images/scene_{num:02d}.jpg")
+        if ip.exists():
+            max_img_mtime = max(max_img_mtime, ip.stat().st_mtime)
+    if max_img_mtime > 0 and facts_path.stat().st_mtime + 2.0 < max_img_mtime:
+        errors.append("[FACTS-STALE]: visual_facts.json is older than the newest scene image; re-run continuity-inspector")
+
+    for num in sorted(expected_scenes & set(scene_facts.keys())):
+        f = scene_facts[num]
+        sc = scene_meta.get(num, {})
+        invariants = _resolve_scene_invariants(cfg, sc)
+
+        # Mandatory core physics/silhouette fields (fail closed if omitted!)
+        for req_key in ("grounding_ok", "scale_ok"):
+            if req_key not in f or not isinstance(f[req_key], bool):
+                errors.append(f"Scene {num:02d} [FACTS-MISSING-FIELD]: mandatory boolean '{req_key}' missing or non-bool")
+
+        if invariants.get("snowExteriorOnly") is True and f.get("snow_on_interior_sill") is True:
+            errors.append(f"Scene {num:02d} [FACT-SNOW]: snow_on_interior_sill=true violates snowExteriorOnly")
+        if invariants.get("cornerBetweenShelfAndDoor") is False and f.get("corner_between_shelf_and_door") is True:
+            errors.append(f"Scene {num:02d} [FACT-CORNER]: corner_between_shelf_and_door=true violates flat continuous wall")
+        exp_cal = invariants.get("calendarSide")
+        cal_val = f.get("calendar_side")
+        if exp_cal and cal_val not in (None, "not_visible", exp_cal):
+            errors.append(f"Scene {num:02d} [FACT-CALENDAR]: calendar_side='{cal_val}' violates '{exp_cal}'")
+        if invariants.get("upperBookshelfAboveJarShelf") is True and f.get("upper_bookshelf_present") is False:
+            errors.append(f"Scene {num:02d} [FACT-BOOKSHELF]: upper_bookshelf_present=false (use 'cropped_above_frame' if framing excludes top wall)")
+        max_sinks = invariants.get("sinkCount")
+        sink_vis = f.get("sink_count_visible")
+        if isinstance(max_sinks, int) and not isinstance(max_sinks, bool) and isinstance(sink_vis, int) and not isinstance(sink_vis, bool) and sink_vis > max_sinks:
+            errors.append(f"Scene {num:02d} [FACT-SINKS]: sink_count_visible={sink_vis} exceeds sinkCount={max_sinks}")
+        if invariants.get("kitchenTableExists") is False and f.get("kitchen_table_visible") is True:
+            errors.append(f"Scene {num:02d} [FACT-TABLE]: kitchen_table_visible=true violates kitchenTableExists=false")
+        if f.get("big_jar_contents") in ("empty", "star_cookies", "chocolate_chip", "iced_cookies"):
+            errors.append(f"Scene {num:02d} [FACT-BIG-JAR]: big_jar_contents='{f['big_jar_contents']}' violates plain humanoid biscuits lock")
+        if f.get("big_jar_crowd_present") is False and f.get("big_jar_contents") != "not_visible":
+            errors.append(f"Scene {num:02d} [FACT-CROWD]: big_jar_crowd_present=false (background biscuit crowd vanished)")
+        exp_cast = sc.get("expectedContainerCast")
+        if isinstance(exp_cast, list) and exp_cast and f.get("big_jar_contents") != "not_visible":
+            raw_cast = f.get("big_jar_named_cast_present")
+            if not isinstance(raw_cast, list):
+                errors.append(f"Scene {num:02d} [FACT-CAST-SCHEMA]: big_jar_named_cast_present must be a list of character IDs")
+            else:
+                actual_cast = {str(x).lower() for x in raw_cast}
+                missing_cast = [c for c in exp_cast if str(c).lower() not in actual_cast]
+                if missing_cast:
+                    errors.append(f"Scene {num:02d} [FACT-CAST-MISSING]: expected named cast {missing_cast} missing from container")
+        if f.get("radio_visible") is False:
+            errors.append(f"Scene {num:02d} [FACT-RADIO]: radio_visible=false (use 'cropped_out' if framing excludes right shelf)")
+        if f.get("non_verbal_mouth_visible") is True:
+            errors.append(f"Scene {num:02d} [FACT-MOUTH]: non_verbal_mouth_visible=true violates nonVerbal character lock")
+        if f.get("silhouette_lock_ok") is False:
+            errors.append(f"Scene {num:02d} [FACT-SILHOUETTE]: silhouette_lock_ok=false (blocking character anatomy/button/prop violation)")
+        if f.get("grounding_ok") is False:
+            errors.append(f"Scene {num:02d} [FACT-PHYSICS]: grounding_ok=false (floating object or unbraced character)")
+        if f.get("scale_ok") is False or f.get("cat_scale_vs_radio_ok") is False:
+            errors.append(f"Scene {num:02d} [FACT-SCALE]: scale_ok or cat_scale_vs_radio_ok is false")
+        if f.get("shadow_matches_owner") is False:
+            errors.append(f"Scene {num:02d} [FACT-SHADOW]: shadow_matches_owner=false")
 
     return errors, warnings
 
@@ -760,7 +1048,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Deterministic Image, Audio & Video QA for Google Flow Story Studio")
     parser.add_argument("project_dir", help="Project directory containing story_config.json")
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
-    parser.add_argument("--mode", choices=["images", "audio", "video", "both", "all"], default="both")
+    parser.add_argument("--mode", choices=["images", "verify-facts", "audio", "video", "both", "all"], default="both")
     parser.add_argument("--whisper", dest="use_whisper", action="store_true", default=True, help="Enable local faster-whisper ASR check (default: ON)")
     parser.add_argument("--no-whisper", dest="use_whisper", action="store_false", help="Skip faster-whisper ASR check")
     parser.add_argument("--whisper-model", default=None, help="faster-whisper model size (default: small.en for English, small otherwise)")
@@ -778,6 +1066,11 @@ def main() -> None:
         all_errors.extend(e)
         all_warnings.extend(w)
         record_gate(project_dir, args.episode, "images_precheck", passed=(len(e) == 0), details=f"{len(e)} errors, {len(w)} warnings")
+
+    if args.mode == "verify-facts":
+        e, w = qa_verify_facts(project_dir, args.episode)
+        all_errors.extend(e)
+        all_warnings.extend(w)
 
     if args.mode in ("audio", "both", "all"):
         e, w, preview_mp3 = qa_audio(
