@@ -11,7 +11,7 @@ Use this skill to produce any episode (`ep01`..`epNN`) inside a project configur
 1. Support user-written, AI-written (3-Pass Write-Backwards Writers' Room), or co-written scripts. Follow animatic pacing (8–22 words/scene, ~50–60% dialogue, show-don't-tell, hard-cut endings, inline Orpheus/Chatterbox emotion tags `<gasp>`, `<sigh>`, `<chuckle>`, etc.).
 2. Populate structured `visualSpec` on scenes (`shotScale`, `cameraAngle`, `cameraZone`, optional `statePlateId`, `lightingMood`, `subjects[]`, `activeProps[]`, `atomicAction`, `surfaceContact`, `route`, `lockedSequence`) and declare any mid-episode `statePlates[]` when characters permanently enter a shared container/set.
    - **Plate-Honest Staging & Decoupled Angle Plates:** Honor each zone's `plateGeometryContract` in `story_config.json` (never place a human torso behind a wall-mounted shelf or invent a foreground table on a flat open-floor plate). If a beat truly needs a new camera angle, generate a character-free `2K` Master Plate in `00-LIB` first (attaching ONLY the source room plate, zero characters), then composite characters onto that new plate.
-   - **IP-Filter & Story-Context Hygiene:** Use pure visual craft terms in `promptPrefix` (no `"TV show"`/studio nouns) and visual descriptors in `promptAlias` for IP-sensitive characters; keep characters at true scale and **never violate story continuity** (e.g., lifeless characters must stay flat/motionless) to dodge a probabilistic post-generation IP block.
+   - **IP-Filter, Prop-Proximity & Story-Context Hygiene:** Use pure visual craft terms in `promptPrefix` (no `"TV show"`/studio nouns) and visual descriptors in `promptAlias` for IP-sensitive characters; keep characters at true scale and **never violate story continuity** (e.g., lifeless characters must stay flat/motionless) to dodge a probabilistic post-generation IP block. For hands manipulating small/flexible props (scarves, strings, lids, paperclips), state both exact prop scale and direct fingertip contact at the attachment point (or stage the beat as *"just finished"* with empty hands admiring nearby) to prevent prop-stretching across spatial gaps.
 3. **Compile deterministic positive-only prompts & attachment manifests (`≤ 4` refs, excluding `bakedProps`):**
    ```powershell
    "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/compile_prompts.py" "<project_dir>" epXX
@@ -39,8 +39,9 @@ Delegate to **fresh ephemeral** `browser` subagents (`Model: "flash"`, max **10�
   - Always download and retain Candidate 1 locally before attempting any retry.
   - Log **every** generation, local edit, or crop attempt via `scripts/flow_telemetry.py log-attempt` into `episodes/<epXX>/generation_log.jsonl` **before** deleting failed error cards in Flow.
   - Never delete approved episode images or completed projects in Google Flow.
-- **Google Flow Single-Turn Local Edit for Localized Defects:**
-  - If a downloaded frame has strong composition, lighting, and scale but a localized trait slip (e.g., stray torso dot, flipped notch side, minor mouth/prop detail), route it to **Google Flow's single-turn image edit** (`action: "flow_local_edit"`) instead of full-frame regeneration.
+- **Google Flow Single-Turn Local Edit (In-Place Fixes) & 1:1 ROI Check:**
+  - If a downloaded frame has strong composition, lighting, and scale but a localized **in-place** defect (e.g., stray torso dot, flipped notch side, stretched prop, minor mouth/prop scrap), route it to **Google Flow's single-turn image edit** (`action: "flow_local_edit"`) instead of full-frame regeneration. Avoid asking local edits to relocate limbs across the frame while locking the torso.
+  - Before approving any generated or edited frame during interactive review, always inspect a **1:1 native-resolution ROI crop** of the active character/hand/prop zone (never judge micro-details from shrunk contact-sheet thumbnails alone).
 - **Lean Orchestrator:** Do **NOT** read raw individual scene JPGs in `MAIN` — only read contact/crop sheets and JSON/Markdown reports.
 
 ## Step 4 — Signal QA Pre-Check + Parallel Cross-Model Dual-Gate QC
