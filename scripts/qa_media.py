@@ -561,11 +561,16 @@ def build_expected_facts_schema(project_dir: Path, ep_id: str, cfg: dict, ep: di
                         "severity": "hard_blocker",
                     }
                 )
-            if ch.get("nonVerbal") is True:
+            sil_and_forb = (str(ch.get("silhouetteLock") or "") + " " + " ".join(forb)).lower()
+            is_mouthless = (
+                ch.get("mouthless") is True
+                or (ch.get("nonVerbal") is True and any(tok in sil_and_forb for tok in ("no mouth", "zero mouth", "mouthless", "blank lower face")))
+            )
+            if is_mouthless:
                 checks.append(
                     {
                         "id": f"non_verbal_{cid}_no_mouth",
-                        "question": f"Non-verbal character '{cid}' must have ZERO mouth (eyes/expression only).",
+                        "question": f"Mouthless non-verbal character '{cid}' must have ZERO mouth (eyes/expression only).",
                         "checkType": "bool",
                         "expected": True,
                         "allowedWhenCropped": ["occluded", "not_applicable"],

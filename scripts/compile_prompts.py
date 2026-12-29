@@ -302,7 +302,11 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
         if ruler and (len(subjects) > 1 or active_props or shot_scale_key in ("wide", "medium_wide", "medium")):
             details.append(ruler)
         if subj.get("screenSide"):
-            details.append(f"on the {_clean_sentence(subj['screenSide'])}")
+            ss = _clean_sentence(subj["screenSide"])
+            if re.match(r"^(?:in|inside|on|at|above|below|beside|behind|near|outside|front)\b", ss, re.IGNORECASE):
+                details.append(ss)
+            else:
+                details.append(f"on the {ss}")
         if subj.get("pose"):
             details.append(_clean_sentence(subj["pose"]))
         if subj.get("expression"):

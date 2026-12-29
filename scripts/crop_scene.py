@@ -102,7 +102,7 @@ def crop_to_aspect_with_info(
     elif ext == ".webp":
         resized.save(output_path, format="WEBP", quality=93)
     else:
-        resized.save(output_path, format="JPEG", quality=93)
+        resized.save(output_path, format="JPEG", quality=96, subsampling=0)
     return output_path, info
 
 
