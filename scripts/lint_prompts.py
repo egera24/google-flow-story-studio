@@ -491,7 +491,9 @@ def lint_episode(
             if speaker and speaker != "narrator" and sc.get("speakerOffscreen") is not True:
                 subj_ids = {str(s.get("id", "")).strip().lower() for s in (vs.get("subjects") or []) if isinstance(s, dict)}
                 baked_c = {str(c).strip().lower() for c in (zone_info.get("bakedCast") or [])} if zone_info else set()
-                if speaker not in subj_ids and speaker not in baked_c:
+                present_ids = subj_ids | baked_c
+                speaker_present = any(speaker == pid or speaker in pid.split("_") for pid in present_ids)
+                if not speaker_present:
                     errors.append(
                         f"Scene {num:02d} [SPEAKER-HIDDEN]: speaker '{speaker}' is not in visualSpec.subjects "
                         "or statePlate.bakedCast (add speaker to subjects or set speakerOffscreen: true)"

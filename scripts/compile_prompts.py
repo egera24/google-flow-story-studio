@@ -342,14 +342,14 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
             contact += " with soft grounded contact shadows"
         parts.append(f"{contact}.")
 
-    # Explicit Reference Role Map (never re-lists plate furniture inventory)
+    # Explicit Reference Role Map (concise, never re-lists plate furniture inventory)
     mood_key = str(vs.get("lightingMood") or zone_info.get("lightingMood") or sc.get("mood") or "").strip()
     pal = ((cfg.get("colorPalettes") or {}).get(mood_key) or {}) if mood_key else {}
-    mood_phrase = _clean_sentence(pal.get("description") or mood_key.replace("_", " ") or "matching")
+    mood_phrase = _clean_sentence(mood_key.replace("_", " ") or pal.get("description") or "matching")
     plate_name = zone_info["flowName"]
     parts.append(
-        f"Match exact background architecture, set props, and {mood_phrase} lighting palette from {plate_name}; "
-        f"use attached character and prop references strictly for subject identity and design, not background or pose."
+        f"Match background architecture and {mood_phrase} palette from {plate_name}; "
+        f"use attached character/prop refs strictly for subject design."
     )
 
     prompt = re.sub(r"\s+", " ", " ".join(parts)).strip()
