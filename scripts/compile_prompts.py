@@ -353,7 +353,7 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
     plate_name = zone_info["flowName"]
     parts.append(
         f"Match background architecture and {mood_phrase} palette from {plate_name}; "
-        f"use attached character/prop refs strictly for subject design."
+        f"use attached character/prop refs strictly for identity and design, not relative scale."
     )
 
     prompt = re.sub(r"\s+", " ", " ".join(parts)).strip()
