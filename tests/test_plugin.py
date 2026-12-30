@@ -546,5 +546,42 @@ class TestFlowWorkspace(unittest.TestCase):
             self.assertEqual(fw["productionProject"]["title"], "STORY | SKY-PIRATES | S02")
 
 
+class TestRenderBlockout(unittest.TestCase):
+    def test_render_blockout_creates_valid_16x9_png_with_geometry(self) -> None:
+        from PIL import Image
+        import render_blockout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scene = {
+                "setId": "test_room",
+                "backgroundColor": "#EAE0CC",
+                "cameras": {
+                    "side_view": {
+                        "pos": [1.0, 0.5, 1.5],
+                        "lookAt": [1.5, 3.5, 1.1],
+                        "vfovDeg": 50,
+                        "width": 320,
+                        "height": 180,
+                    }
+                },
+                "elements": [
+                    {"type": "checkered_floor", "min": [0, 0, 0], "size": [3, 4, 0], "tileSize": 0.5, "colorA": "#EFE3D4", "colorB": "#D6827B"},
+                    {"type": "box", "min": [0.5, 3.2, 0.0], "size": [1.2, 0.6, 0.9], "color": "#6FA48A"},
+                    {"type": "box", "min": [0.6, 3.18, 0.1], "size": [0.5, 0.03, 0.6], "color": "#E8BD70"},
+                    {"type": "cylinder", "center": [0.8, 3.5, 0.9], "radius": 0.1, "height": 0.2, "color": "#F2EDE4"},
+                ],
+            }
+            out_png = root / "blockout_side.png"
+            res = render_blockout.render_camera(scene, "side_view", out_png)
+            self.assertTrue(out_png.is_file())
+            self.assertEqual(res["size"], [320, 180])
+            self.assertGreater(res["polygons"], 10)
+            with Image.open(out_png) as im:
+                self.assertEqual(im.size, (320, 180))
+                # Ensure non-uniform rendered output (multiple distinct colors present)
+                self.assertGreater(len(set(im.getdata())), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
