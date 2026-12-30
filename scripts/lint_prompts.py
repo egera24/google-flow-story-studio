@@ -225,11 +225,13 @@ def lint_episode(
                     if isinstance(ft, str) and ft.strip():
                         all_forbidden_traits.append(ft.strip())
 
-    # Collect fixed left/right room geography locks and real plate-backed zones from setMaps
+    # Collect fixed left/right room geography locks, oriented props, and real plate-backed zones from setMaps
     fixed_sides: dict[str, str] = {}
     known_plate_zones: set[str] = set()
     text_only_poses: set[str] = set()
-    for set_cfg in cfg.get("setMaps", {}).values():
+    oriented_props_by_set: dict[str, dict[str, dict]] = {}
+    camera_poses_by_set: dict[str, dict[str, dict]] = {}
+    for set_id, set_cfg in cfg.get("setMaps", {}).items():
         if not isinstance(set_cfg, dict):
             continue
         for prop_key, side in (set_cfg.get("fixedSides") or {}).items():
@@ -239,11 +241,16 @@ def lint_episode(
         mp_map = set_cfg.get("masterPlates") or {}
         for zk in set(cz_map.keys()) | set(mp_map.keys()):
             known_plate_zones.add(str(zk))
-        fp_poses = (set_cfg.get("floorplan") or {}).get("cameraPoses") or {}
+        fp = set_cfg.get("floorplan") or {}
+        fp_poses = fp.get("cameraPoses") or {}
         if isinstance(fp_poses, dict):
+            camera_poses_by_set[str(set_id)] = fp_poses
             for pk in fp_poses.keys():
                 if str(pk) not in known_plate_zones:
                     text_only_poses.add(str(pk))
+        fp_oriented = fp.get("orientedProps") or {}
+        if isinstance(fp_oriented, dict):
+            oriented_props_by_set[str(set_id)] = fp_oriented
 
     scenes = ep.get("scenes", [])
     if not scenes:
@@ -451,6 +458,41 @@ def lint_episode(
                             f"Scene {num:02d} [ANCHORS]: prompt references '{char_id}' ({alias[:40]}...) "
                             f"but '{char_id}' is not listed in scene anchors"
                         )
+
+            # Enforce mandatory baked container/zone occupants declared on the active plate
+            if zone_info is not None:
+                for occ in zone_info.get("bakedOccupants") or []:
+                    occ_clean = str(occ).strip()
+                    if not occ_clean:
+                        continue
+                    occ_tokens = [t for t in re.findall(r"[a-z]{4,}", occ_clean.lower()) if t not in {"with", "from", "into", "that", "this", "inside", "behind", "background"}]
+                    if occ_clean.lower() not in p_low:
+                        matched = sum(1 for t in occ_tokens if t in p_low)
+                        if not occ_tokens or (matched / len(occ_tokens)) < 0.6:
+                            errors.append(
+                                f"Scene {num:02d} [BAKED-OCCUPANTS-MISSING]: zone '{camera_zone or state_plate_id}' "
+                                f"requires preserving baked occupant '{occ_clean}' in prompt"
+                            )
+
+                # Advisory check: oriented prop side-facing lock when camera looks parallel to prop's frontNormal
+                set_id = str(zone_info.get("setId") or "")
+                pose_info = (camera_poses_by_set.get(set_id) or {}).get(camera_zone)
+                look_vec = str((pose_info or {}).get("look_vector") or "")
+                for prop_key, oprop in (oriented_props_by_set.get(set_id) or {}).items():
+                    if not isinstance(oprop, dict):
+                        continue
+                    front_norm = str(oprop.get("frontNormal") or "").strip()
+                    if not front_norm or not look_vec or front_norm not in look_vec:
+                        continue
+                    prop_words = [w for w in prop_key.lower().replace("_", " ").split() if len(w) >= 4]
+                    if prop_words and any(w in p_low for w in prop_words):
+                        mentions_front = bool(re.search(r"\b(front\s+dial|dial\s+face|front\s+grille|front\s+face|facing\s+the\s+(?:camera|lens))\b", p_low))
+                        mentions_side = bool(re.search(r"\b(side\s+panel|side-facing|side\s+view|smooth\s+.*side)\b", p_low))
+                        if mentions_front and not mentions_side:
+                            warnings.append(
+                                f"Scene {num:02d} [ORIENTED-PROP-SIDE]: oriented prop '{prop_key}' has frontNormal='{front_norm}' "
+                                f"parallel to camera look_vector ('{look_vec}'); lock its smooth side panel facing the lens instead of its front face"
+                            )
 
         # 3b. visualSpec-specific compiler, physics, word-budget, speaker & pre-route checks
         if vs is not None:

@@ -44,6 +44,7 @@ def append_attempt(
     gate_verdict: str = "pending",
     defect_codes: list[str] | None = None,
     kept_as_best: bool = False,
+    archived_path: str = "",
     notes: str = "",
 ) -> Path:
     entry = {
@@ -60,6 +61,8 @@ def append_attempt(
         "defectCodes": [d for d in (defect_codes or []) if d],
         "keptAsBest": bool(kept_as_best),
     }
+    if archived_path:
+        entry["archivedPath"] = archived_path
     if notes:
         entry["notes"] = notes
 
@@ -170,6 +173,7 @@ def main() -> None:
     p_log.add_argument("--gate-verdict", choices=["pass", "fail", "pending"], default="pending")
     p_log.add_argument("--defect-codes", default="", help="Comma-separated defect codes if failed")
     p_log.add_argument("--kept-as-best", action="store_true")
+    p_log.add_argument("--archived-path", default="", help="Optional _trash/... relative path if image was stashed")
     p_log.add_argument("--notes", default="")
 
     sub.add_parser("summarize", help="Compute First-Pass Rate, Edit Rescue Rate & Defect Pareto -> qa_metrics.json")
@@ -193,6 +197,7 @@ def main() -> None:
             gate_verdict=args.gate_verdict,
             defect_codes=defs,
             kept_as_best=args.kept_as_best,
+            archived_path=args.archived_path,
             notes=args.notes,
         )
         print(f"[TELEMETRY] Logged Scene {args.scene:02d} attempt #{args.attempt} ({args.action}/{args.outcome}) -> {lp}")

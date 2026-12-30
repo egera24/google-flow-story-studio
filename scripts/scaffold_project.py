@@ -36,6 +36,7 @@ def scaffold_project(
     (target_dir / "assets" / "anchors").mkdir(parents=True, exist_ok=True)
     (target_dir / "assets" / "voice_anchors").mkdir(parents=True, exist_ok=True)
     (target_dir / "exports").mkdir(parents=True, exist_ok=True)
+    (target_dir / "_trash").mkdir(parents=True, exist_ok=True)
 
     for i in range(1, episodes + 1):
         ep_dir = target_dir / "episodes" / f"ep{i:02d}"

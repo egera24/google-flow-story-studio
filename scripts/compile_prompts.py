@@ -109,6 +109,7 @@ def resolve_zone_info(
                     "defaultShotScale": str(raw_z.get("defaultShotScale") or "").strip(),
                     "bakedProps": [str(x) for x in (raw_z.get("bakedProps") or [])],
                     "bakedCast": [str(x) for x in (raw_z.get("bakedCast") or [])],
+                    "bakedOccupants": [str(x) for x in (raw_z.get("bakedOccupants") or [])],
                     "inspectionRois": list(raw_z.get("inspectionRois") or []),
                     "visibleWalls": list(raw_z.get("visibleWalls") or []),
                     "occludedWalls": list(raw_z.get("occludedWalls") or []),
@@ -128,6 +129,7 @@ def resolve_zone_info(
                     "defaultShotScale": "",
                     "bakedProps": [],
                     "bakedCast": [],
+                    "bakedOccupants": [],
                     "inspectionRois": list(set_cfg.get("detailCropRegions") or []),
                     "visibleWalls": list((pose_cfg or {}).get("visible_walls") or []),
                     "occludedWalls": list((pose_cfg or {}).get("occluded_walls") or []),
@@ -145,6 +147,7 @@ def resolve_zone_info(
             "defaultShotScale": "",
             "bakedProps": [],
             "bakedCast": [],
+            "bakedOccupants": [],
             "inspectionRois": [],
             "visibleWalls": [],
             "occludedWalls": [],
@@ -160,6 +163,8 @@ def resolve_zone_info(
             merged["bakedProps"] = sorted(set(merged.get("bakedProps", [])) | {str(x) for x in sp_obj["bakedProps"]})
         if sp_obj.get("bakedCast") is not None:
             merged["bakedCast"] = [str(x) for x in sp_obj["bakedCast"]]
+        if sp_obj.get("bakedOccupants") is not None:
+            merged["bakedOccupants"] = [str(x) for x in sp_obj["bakedOccupants"]]
         if sp_obj.get("inspectionRois"):
             merged["inspectionRois"] = list(sp_obj["inspectionRois"])
         merged["isStatePlate"] = True
@@ -345,6 +350,14 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
         if "shadow" not in contact.lower():
             contact += " with soft grounded contact shadows"
         parts.append(f"{contact}.")
+
+    # Auto-preserve mandatory baked container/zone occupants declared on the plate
+    baked_occupants = [_clean_sentence(x) for x in (zone_info.get("bakedOccupants") or []) if _clean_sentence(x)]
+    if baked_occupants:
+        existing_low = " ".join(parts).lower()
+        missing_occ = [occ for occ in baked_occupants if occ.lower() not in existing_low]
+        if missing_occ:
+            parts.append(f"Preserve {'; '.join(missing_occ)} in the background.")
 
     # Explicit Reference Role Map (concise, never re-lists plate furniture inventory)
     mood_key = str(vs.get("lightingMood") or zone_info.get("lightingMood") or sc.get("mood") or "").strip()

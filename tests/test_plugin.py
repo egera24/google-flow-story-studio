@@ -23,6 +23,7 @@ import compile_prompts
 import crop_scene
 import export_video
 import flow_telemetry
+import flow_trash
 import flow_workspace
 import gate_ledger
 import generate_audio
@@ -581,6 +582,236 @@ class TestRenderBlockout(unittest.TestCase):
                 self.assertEqual(im.size, (320, 180))
                 # Ensure non-uniform rendered output (multiple distinct colors present)
                 self.assertGreater(len(set(im.getdata())), 4)
+
+
+class TestBakedOccupantsAndOrientedProps(unittest.TestCase):
+    def test_baked_occupants_auto_injected_and_linted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "assets").mkdir(parents=True, exist_ok=True)
+            plate_path = root / "assets" / "plate_shelf.jpg"
+            plate_path.write_bytes(b"\xff\xd8\xff\xd9")
+
+            cfg = {
+                "projectTitle": "Test Story",
+                "flowWorkspace": {
+                    "prefix": "STORY",
+                    "storySlug": "TEST-STORY",
+                    "season": 1,
+                    "projectGranularity": "per_season",
+                    "libraryProject": {"title": "STORY | TEST-STORY | 00-LIB", "url": "https://flow.google.com/project/lib"},
+                    "productionProject": {"title": "STORY | TEST-STORY | S01", "url": "https://flow.google.com/project/s01"},
+                },
+                "visualStyle": {"promptPrefix": "2D hand-drawn gouache illustration"},
+                "setMaps": {
+                    "room": {
+                        "floorplan": {
+                            "orientedProps": {
+                                "vintage_radio": {"anchorWall": "westWall", "frontNormal": "+E"},
+                            },
+                            "cameraPoses": {
+                                "jar_up": {"look_vector": "+E / +Up"},
+                            },
+                        },
+                        "cameraZones": {
+                            "jar_up": {
+                                "flowName": "PLATE_S01_Jar_Up",
+                                "localImage": "assets/plate_shelf.jpg",
+                                "lightingMood": "warm_day",
+                                "bakedOccupants": ["packed crowd of plain clay figurines inside the left display case"],
+                            }
+                        },
+                    }
+                },
+                "anchors": {
+                    "characters": [
+                        {"id": "hero", "flowName": "CHAR_Hero", "localImage": "assets/plate_shelf.jpg", "promptAlias": "tiny clay hero"}
+                    ],
+                    "props": [],
+                    "locations": [],
+                },
+            }
+            ep_dir = root / "episodes" / "ep01"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            ep = {
+                "number": 1,
+                "title": "Ep 1",
+                "scenes": [
+                    {
+                        "scene": 1,
+                        "cameraZone": "jar_up",
+                        "speaker": "narrator",
+                        "text": "The hero looked up.",
+                        "anchors": ["hero"],
+                        "visualSpec": {
+                            "cameraZone": "jar_up",
+                            "shotScale": "medium",
+                            "cameraAngle": "low_angle",
+                            "subjects": [{"id": "hero", "pose": "looking up"}],
+                            "atomicAction": "Hero looks up past the vintage radio",
+                            "surfaceContact": "Hero feet planted on floor",
+                        },
+                    }
+                ],
+            }
+            (root / "story_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (ep_dir / "episode.json").write_text(json.dumps(ep), encoding="utf-8")
+
+            res = compile_prompts.compile_episode(root, "ep01", write=True)
+            self.assertEqual(res["compiled_count"], 1)
+            compiled_ep = json.loads((ep_dir / "episode.json").read_text(encoding="utf-8"))
+            compiled_prompt = compiled_ep["scenes"][0]["prompt"]
+            self.assertIn("packed crowd of plain clay figurines inside the left display case", compiled_prompt)
+
+            # Lint passes when bakedOccupants is present
+            errs, _ = lint_prompts.lint_episode(root, "ep01")
+            self.assertFalse(any("BAKED-OCCUPANTS-MISSING" in e for e in errs), errs)
+
+            # Hand-edited prompt dropping bakedOccupants + showing radio front dial triggers both checks
+            compiled_ep["scenes"][0]["visualSpec"] = None
+            compiled_ep["scenes"][0]["prompt"] = (
+                "2D hand-drawn illustration showing tiny clay hero beside vintage radio with its front dial facing the camera."
+            )
+            (ep_dir / "episode.json").write_text(json.dumps(compiled_ep), encoding="utf-8")
+            errs2, warns2 = lint_prompts.lint_episode(root, "ep01")
+            self.assertTrue(any("BAKED-OCCUPANTS-MISSING" in e for e in errs2), errs2)
+            self.assertTrue(any("ORIENTED-PROP-SIDE" in w for w in warns2), warns2)
+
+
+class TestFlowTrash(unittest.TestCase):
+    def test_stash_episode_anchor_collisions_dedup_and_hash_isolation(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "my_story"
+            scaffold_project.scaffold_project(root, title="Test Story", season=2, episodes=2)
+            self.assertTrue((root / "_trash").is_dir())
+
+            fixed_ts = datetime(2026, 12, 30, 18, 25, 10, tzinfo=timezone.utc)
+
+            # 1. Episode scene stash (move)
+            src1 = root / "tmp_download_1.jpg"
+            _make_textured_image(src1, seed=1)
+            res1 = flow_trash.stash_image(
+                root,
+                src1,
+                episode="ep01",
+                scene=4,
+                action="generate",
+                resolution="1k",
+                attempt=1,
+                reason="flow_delete",
+                timestamp=fixed_ts,
+            )
+            self.assertFalse(src1.exists())
+            self.assertFalse(res1["deduplicated"])
+            self.assertEqual(
+                res1["archivedPath"],
+                "_trash/ep01/S02_ep01_s04_gen_1k_a01_20261230-182510.jpg",
+            )
+            self.assertTrue((root / res1["archivedPath"]).exists())
+
+            # 2. Same-second collision with different bytes -> _02 suffix (zero overwrite)
+            src2 = root / "tmp_download_2.jpg"
+            _make_textured_image(src2, seed=2)
+            res2 = flow_trash.stash_image(
+                root,
+                src2,
+                episode="ep01",
+                scene=4,
+                action="generate",
+                resolution="1k",
+                attempt=1,
+                reason="flow_delete",
+                timestamp=fixed_ts,
+            )
+            self.assertFalse(res2["deduplicated"])
+            self.assertEqual(
+                res2["archivedPath"],
+                "_trash/ep01/S02_ep01_s04_gen_1k_a01_20261230-182510_02.jpg",
+            )
+            self.assertTrue((root / res1["archivedPath"]).exists())
+            self.assertTrue((root / res2["archivedPath"]).exists())
+
+            # 3. Exact same bytes in same scope+target -> deduplicated
+            src3 = root / "tmp_download_dup.jpg"
+            _make_textured_image(src3, seed=1)
+            res3 = flow_trash.stash_image(
+                root,
+                src3,
+                episode="ep01",
+                scene=4,
+                action="generate",
+                resolution="1k",
+                attempt=1,
+                reason="keep_best",
+                timestamp=fixed_ts,
+            )
+            self.assertTrue(res3["deduplicated"])
+            self.assertEqual(res3["archivedPath"], res1["archivedPath"])
+            self.assertFalse(src3.exists())
+
+            # 4. Anchor/plate stash (--copy keeps source intact)
+            plate = root / "assets" / "anchors" / "plate_wide_day.jpg"
+            _make_textured_image(plate, seed=3)
+            res_anc = flow_trash.stash_image(
+                root,
+                plate,
+                anchor="PLATE_S02_Prep_Counter",
+                action="superseded",
+                resolution="2k",
+                attempt=2,
+                reason="superseded",
+                copy_only=True,
+                timestamp=fixed_ts,
+            )
+            self.assertTrue(plate.exists())
+            self.assertEqual(
+                res_anc["archivedPath"],
+                "_trash/00_anchors/S02_00LIB_PLATE_S02_Prep_Counter_superseded_2k_a02_20261230-182510.jpg",
+            )
+
+            # 5. list_trash & compute_stats
+            ep_rows = flow_trash.list_trash(root, episode="ep01", scene=4)
+            self.assertEqual(len(ep_rows), 2)
+            anc_rows = flow_trash.list_trash(root, anchor="Prep_Counter")
+            self.assertEqual(len(anc_rows), 1)
+            st = flow_trash.compute_stats(root)
+            self.assertEqual(st["totalFiles"], 3)
+            self.assertEqual(st["byScope"]["ep01"]["files"], 2)
+            self.assertEqual(st["byScope"]["00_anchors"]["files"], 1)
+
+            # 6. Telemetry records archivedPath
+            lp = flow_telemetry.append_attempt(
+                root,
+                "ep01",
+                scene=4,
+                attempt=1,
+                action="generate",
+                resolution="1k",
+                attachments=["PLATE_S02_Prep_Counter"],
+                prompt_hash="abcd1234",
+                outcome="downloaded",
+                gate_verdict="fail",
+                archived_path=res1["archivedPath"],
+            )
+            logged = json.loads(lp.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(logged["archivedPath"], res1["archivedPath"])
+
+            # 7. gate_ledger images hash is completely unaffected by _trash/ contents
+            ep_dir = root / "episodes" / "ep01"
+            live_img = ep_dir / "images" / "scene_01.jpg"
+            _make_textured_image(live_img, seed=4)
+            (ep_dir / "episode.json").write_text(
+                json.dumps({"number": 1, "title": "Ep 1", "scenes": [{"scene": 1}]}),
+                encoding="utf-8",
+            )
+            h_before = gate_ledger.compute_images_hash(root, "ep01")
+            extra = root / "extra_discard.jpg"
+            _make_textured_image(extra, seed=5)
+            flow_trash.stash_image(root, extra, episode="ep01", scene=1, timestamp=fixed_ts)
+            h_after = gate_ledger.compute_images_hash(root, "ep01")
+            self.assertEqual(h_before, h_after)
 
 
 if __name__ == "__main__":
