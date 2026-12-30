@@ -21,6 +21,7 @@ Use this skill **only after the user explicitly approves** exporting an episode 
 `export_video.py` automatically verifies the fail-closed SHA-256 ledger (`episodes/epXX/gate_status.json`) for `lint`, `images_precheck`, `visual_qc`, `audio_qa`, and `audio_review` before rendering, and aborts if any upstream asset changed since its last QC pass.
 
 ```powershell
+python "<plugin_dir>/scripts/telemetry_report.py" link-session "<project_dir>" --artifact-dir "<Artifact Directory Path>" --episode epXX --phase export
 "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/export_video.py" "<project_dir>" epXX --audio-mode gentle_music
 ```
 Or pure narration (on macOS/Linux use `<plugin_dir>/.venv/bin/python`):

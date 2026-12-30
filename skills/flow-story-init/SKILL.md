@@ -19,6 +19,7 @@ If the user hasn't already provided them, ask concisely for:
 ## Step 2 — Scaffold Project Directory
 ```powershell
 python "<plugin_dir>/scripts/scaffold_project.py" "<project_dir>" --title "<Series Title>" --season 1 --episodes <N>
+python "<plugin_dir>/scripts/telemetry_report.py" link-session "<project_dir>" --artifact-dir "<Artifact Directory Path>" --episode init --phase init
 ```
 
 ## Step 3 — Author Story Bible, Populate `story_config.json` (`v6` Schema), & Run Gate 0 Bible Audit

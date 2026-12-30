@@ -528,6 +528,22 @@ def record_gate(
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(p)
+
+    # Append-only gate history for gate first-pass rate & rework window telemetry
+    history_entry = {
+        "timestamp": entry["timestamp"],
+        "episode": ep_id,
+        "gate": gate_name,
+        "passed": entry["passed"],
+        "details": entry["details"],
+        "hashes": entry["hashes"],
+    }
+    hp = project_dir / "episodes" / ep_id / "gate_history.jsonl"
+    try:
+        with hp.open("a", encoding="utf-8") as hf:
+            hf.write(json.dumps(history_entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
     return p
 
 
@@ -606,6 +622,37 @@ def main() -> None:
     req = STAGE_REQUIREMENTS[args.stage]
     ok, failures = verify_gates(project_dir, args.episode, req)
     print(f"=== Gate Verification ({args.stage}): {project_dir.name} / {args.episode} ===")
+    if args.stage in ("export", "all"):
+        # Non-blocking telemetry completeness notice (CLI only; never alters verify_gates() or exit code)
+        _, ep_data = _load_episode(project_dir, args.episode)
+        ep_scene_nums = sorted(
+            {
+                int(sc["scene"])
+                for sc in ((ep_data or {}).get("scenes") or [])
+                if isinstance(sc, dict) and sc.get("scene") is not None
+            }
+        )
+        gen_log = project_dir / "episodes" / args.episode / "generation_log.jsonl"
+        logged_nums: set[int] = set()
+        if gen_log.exists():
+            for raw in gen_log.read_text(encoding="utf-8-sig").splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                    if isinstance(rec, dict) and rec.get("scene") is not None:
+                        logged_nums.add(int(rec["scene"]))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+        missing_tel = [n for n in ep_scene_nums if n not in logged_nums]
+        if missing_tel:
+            preview = ", ".join(str(n) for n in missing_tel[:10])
+            suffix = f" (+{len(missing_tel) - 10} more)" if len(missing_tel) > 10 else ""
+            print(
+                f"  [TELEMETRY WARN] generation_log.jsonl is missing {len(missing_tel)}/{len(ep_scene_nums)} "
+                f"episode scene(s): [{preview}{suffix}] (non-blocking)"
+            )
     if ok:
         print(f"ALL REQUIRED GATES VERIFIED ({', '.join(req)}).")
         sys.exit(0)
