@@ -132,17 +132,17 @@ def generate_episode_audio(
     default_prof = cast.get("narrator", {"voice": "dan", "temperature": 0.55})
 
     if cfg_path.exists():
-        errors, _ = lint_episode(project_dir, ep_id)
+        errors, warnings = lint_episode(project_dir, ep_id)
         cast_errors = [e for e in errors if "[AUDIO-CAST]" in e]
         if cast_errors:
             print("\n[BLOCKING AUDIO-CAST ERRORS] Fix story_config.json before generating audio:")
             for e in cast_errors:
                 print(f"  - {e}")
             sys.exit(2)
-        tts_errors = [e for e in errors if "[TTS]" in e]
-        if tts_errors:
-            print("\n[TTS PRONUNCIATION WARNINGS] Fix these before final export:")
-            for w in tts_errors:
+        tts_issues = [e for e in errors if "[TTS" in e] + [w for w in warnings if "[TTS" in w]
+        if tts_issues:
+            print("\n[TTS PRONUNCIATION WARNINGS] Review/fix before final export:")
+            for w in tts_issues:
                 print(f"  - {w}")
             print()
 

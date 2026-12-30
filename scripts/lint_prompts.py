@@ -30,7 +30,7 @@ TTS_BAD_PATTERNS = [
     (re.compile(r"([A-Za-z])\1{2,}"), "stretched repeated letters (e.g. Banzaiii, Shhh, Mmm)"),
     (re.compile(r"\b[A-Z]{2,}\b"), "ALL-CAPS word (can trigger acronym spelling or weird TTS stress)"),
     (re.compile(r"\b(Psst|Gah|Ngh|Bzz|Hmph|Ughh)\b", re.IGNORECASE), "non-dictionary interjection"),
-    (re.compile(r"\w+—\w+—\w+"), "chained em-dashes interrupting speech cadence"),
+    (re.compile(r"(?:—|--).+(?:—|--)"), "chained em-dashes (2+ in one line fragment neural TTS prosody)"),
 ]
 
 # Common valid abbreviations allowed in narration text
@@ -54,8 +54,41 @@ VALID_VOICE_CLONE_EXTS = {".wav", ".mp3", ".flac"}
 TAPE_SPEED_MIN = 0.85
 TAPE_SPEED_MAX = 1.08
 EMOTION_TAG_RE = re.compile(r"<(?:gasp|sigh|chuckle|laugh|groan|sniffle|cough|yawn)>", re.IGNORECASE)
+CHATTERBOX_TAG_RE = re.compile(
+    r"(?:<|\[)(?:gasp|sigh|chuckle|laugh|groan|sniffle|sniff|cough|yawn|shush|clear throat)(?:>|\])",
+    re.IGNORECASE,
+)
 ANY_ANGLE_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9 _-]{1,24})>")
+BRACKET_EMOTION_RE = re.compile(
+    r"\[(?:gasp|sigh|chuckle|laugh|groan|sniffle|sniff|cough|yawn|shush|clear throat)\]",
+    re.IGNORECASE,
+)
 ELLIPSIS_RE = re.compile(r"\.\.\.|…")
+STACKED_PUNCT_RE = re.compile(r"[!?]{2,}")
+TTS_NSW_RE = re.compile(r"(?:[$€£%&#@]|\b\d{1,2}:\d{2}\b|\b\d+(?:[.,]\d+)?(?:st|nd|rd|th|[A-Za-z])?\b|\b(?:Dr|Mr|Mrs|Ms|St|vs|etc|approx|ft|lb|kg|km)\.)")
+AI_ANTITHESIS_RE = re.compile(
+    r"\b(?:not|wasn't|isn't|aren't|weren't)\s+just\s+[^.!?\n]{2,45}[,;—]\s*(?:it's|it\s+was|they're|they\s+were)\b",
+    re.IGNORECASE,
+)
+QUIP_CLICHES = [
+    "that just happened",
+    "well, that escalated",
+    "so that's a thing",
+    "not ideal",
+    "remind me why",
+    "awkward silence",
+    "you might be wondering",
+]
+THERAPY_CLICHES = [
+    "hold space",
+    "holding space",
+    "unpack this",
+    "emotional bandwidth",
+    "my boundaries",
+    "validating your",
+]
+UNCONTRACTED_RE = re.compile(r"\b(?:do not|is not|are not|will not|cannot|did not|have not|it is|that is|I am|we are)\b", re.IGNORECASE)
+CONTRACTED_RE = re.compile(r"\b[A-Za-z]+(?:'t|'s|'m|'re|'ll|'ve|'d)\b")
 
 # Detects stacked negative-trait lists ("no buttons, zero icing, without mouth") in image prompts
 NEGATION_LIST_RE = re.compile(
@@ -259,6 +292,18 @@ def lint_episode(
 
     seen_scene_nums: set[int] = set()
     dialogue_scenes = 0
+    scene_word_counts: list[int] = []
+    heavy_word_run: list[int] = []
+    speaker_contraction_stats: dict[str, list[int]] = {}  # spk -> [lines, contracted_hits, uncontracted_hits]
+    formal_speakers: set[str] = {
+        str(k).lower() for k, v in active_cast_dict.items() if isinstance(v, dict) and v.get("formalRegister") is True
+    }
+    for ch_item in (cfg.get("anchors") or {}).get("characters", []) or []:
+        if isinstance(ch_item, dict) and ch_item.get("formalRegister") is True and ch_item.get("id"):
+            formal_speakers.add(str(ch_item["id"]).lower())
+    chatterbox_speakers: set[str] = {
+        str(k).lower() for k, v in active_cast_dict.items() if isinstance(v, dict) and str(v.get("voiceCloneRef") or "").strip()
+    }
 
     # Track consecutive (cameraZone, shotScale) runs for shot-grammar diversity
     run_key: tuple[str, str] | None = None
@@ -317,18 +362,72 @@ def lint_episode(
         anchors = sc.get("anchors", None)
         vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else None
 
-        # 1. TTS Pronunciation Checks
-        clean_tts_text = EMOTION_TAG_RE.sub("", speech_text)
-        for m in ANY_ANGLE_TAG_RE.finditer(clean_tts_text):
+        # 1. TTS Pronunciation & Dual-Field (text vs speechText) Checks
+        uses_chatterbox = speaker in chatterbox_speakers
+        tag_re = CHATTERBOX_TAG_RE if uses_chatterbox else EMOTION_TAG_RE
+        found_tags = tag_re.findall(speech_text)
+        if len(found_tags) > 1:
             warnings.append(
-                f"Scene {num:02d} [TTS-TAG]: unsupported angle-bracket tag '<{m.group(1)}>' "
-                "(supported: <gasp>, <sigh>, <chuckle>, <laugh>, <groan>, <sniffle>, <cough>, <yawn>)"
+                f"Scene {num:02d} [TTS-MULTI-TAG]: {len(found_tags)} emotion tags in one scene "
+                "(target 0-1 tag per sentence to prevent neural TTS instability)"
             )
-        if ELLIPSIS_RE.search(clean_tts_text):
+        if sc.get("speechText") and (ANY_ANGLE_TAG_RE.search(text) or BRACKET_EMOTION_RE.search(text)):
+            errors.append(
+                f"Scene {num:02d} [CAPTION-TAG-LEAK]: visible caption 'text' contains emotion tag(s); "
+                "keep emotion tags strictly inside 'speechText'"
+            )
+        elif not sc.get("speechText") and (ANY_ANGLE_TAG_RE.search(text) or BRACKET_EMOTION_RE.search(text)):
+            warnings.append(
+                f"Scene {num:02d} [TTS-TAG-IN-TEXT]: emotion tag placed directly in 'text' instead of 'speechText'"
+            )
+
+        clean_tts_text = tag_re.sub("", speech_text)
+        for m in ANY_ANGLE_TAG_RE.finditer(clean_tts_text):
+            allowed_hint = (
+                "<gasp>, <sigh>, <chuckle>, <laugh>, <groan>, <sniffle>, <sniff>, <cough>, <yawn>, <shush>, <clear throat>"
+                if uses_chatterbox
+                else "<gasp>, <sigh>, <chuckle>, <laugh>, <groan>, <sniffle>, <cough>, <yawn>"
+            )
+            warnings.append(
+                f"Scene {num:02d} [TTS-TAG]: unsupported angle-bracket tag '<{m.group(1)}>' (supported: {allowed_hint})"
+            )
+        if ELLIPSIS_RE.search(clean_tts_text) and not uses_chatterbox:
             warnings.append(
                 f"Scene {num:02d} [TTS-ELLIPSIS]: ellipsis ('...') in spoken text can trigger awkward upward "
                 "inflection in Orpheus (prefer a crisp comma, period, or question mark in speechText)"
             )
+        if STACKED_PUNCT_RE.search(clean_tts_text) and not uses_chatterbox:
+            warnings.append(
+                f"Scene {num:02d} [TTS-STACKED-PUNCT]: stacked punctuation ('?!'/'!!') in Orpheus speechText "
+                "can spike pitch or clip (use a single '?' or '!')"
+            )
+        if TTS_NSW_RE.search(clean_tts_text):
+            warnings.append(
+                f"Scene {num:02d} [TTS-NSW]: unnormalized digit/symbol/abbreviation in speechText "
+                "(keep clean digits in 'text' and spell out spoken words in 'speechText')"
+            )
+        if speaker == "narrator" and ('"' in clean_tts_text or "\u201c" in clean_tts_text or "\u201d" in clean_tts_text):
+            warnings.append(
+                f"Scene {num:02d} [TTS-QUOTES]: quotation marks inside narrator speechText can trigger Orpheus tone shifts"
+            )
+        spoken_words_list = re.findall(r"\b\w+(?:'\w+)?\b", clean_tts_text)
+        spoken_wc = len(spoken_words_list)
+        if 1 <= spoken_wc <= 2 and audio_engine in ("orpheus", "chatterbox"):
+            warnings.append(
+                f"Scene {num:02d} [TTS-SHORT]: {spoken_wc}-word utterance in speechText risks autoregressive TTS "
+                "alignment instability (pair with a short carrier phrase or use a 0-word silent beat)"
+            )
+        stripped_end = clean_tts_text.strip().rstrip("\"'”’)")
+        if stripped_end and stripped_end[-1] not in ".!?,;:":
+            warnings.append(
+                f"Scene {num:02d} [TTS-TERMINAL-PUNCT]: speechText lacks terminal punctuation ('.', '!', '?')"
+            )
+        if sc.get("speechText"):
+            cap_wc = len(re.findall(r"\b\w+(?:'\w+)?\b", tag_re.sub("", text)))
+            if cap_wc >= 4 and spoken_wc >= 1 and (spoken_wc < cap_wc * 0.5 or spoken_wc > cap_wc * 1.8):
+                warnings.append(
+                    f"Scene {num:02d} [SPEECHTEXT-DRIFT]: speechText ({spoken_wc}w) diverges sharply from text ({cap_wc}w)"
+                )
         for pat, reason in TTS_BAD_PATTERNS:
             for m in pat.finditer(clean_tts_text):
                 token = m.group(0)
@@ -336,7 +435,8 @@ def lint_episode(
                     continue
                 errors.append(f"Scene {num:02d} [TTS]: '{token}' -> {reason}")
 
-        # 1b. Deterministic Anti-Slop & Animatic Pacing Checks
+        # 1b. Deterministic Anti-Slop, AI Dialogue Tells & Animatic Pacing Checks
+        scene_word_counts.append(spoken_wc)
         if not is_user_written:
             text_low = clean_tts_text.lower()
             for phrase in slop_phrases:
@@ -345,13 +445,44 @@ def lint_episode(
                         f"Scene {num:02d} [AI-SLOP]: narration contains stock cliché '{phrase}' "
                         f"(replace with concrete action, sensory detail, or subtext)"
                     )
-
-            word_count = len(re.findall(r"\b\w+(?:'\w+)?\b", clean_tts_text))
-            if word_count > max_words_per_scene:
+            for phrase in QUIP_CLICHES:
+                if phrase in text_low:
+                    warnings.append(
+                        f"Scene {num:02d} [QUIP-CLICHE]: dialogue contains stock ironic quip '{phrase}' "
+                        "(let tension breathe or use character-specific humor)"
+                    )
+            for phrase in THERAPY_CLICHES:
+                if phrase in text_low:
+                    warnings.append(
+                        f"Scene {num:02d} [AI-TELL-THERAPY]: dialogue contains therapy-speak '{phrase}' "
+                        "(replace with oblique subtext or concrete action)"
+                    )
+            if AI_ANTITHESIS_RE.search(clean_tts_text):
                 warnings.append(
-                    f"Scene {num:02d} [PACING]: {word_count} spoken words on a single still frame "
+                    f"Scene {num:02d} [AI-TELL-ANTITHESIS]: LLM negative parallelism ('not just X; it was Y') — "
+                    "rephrase as direct spoken language"
+                )
+
+            if spoken_wc > max_words_per_scene:
+                warnings.append(
+                    f"Scene {num:02d} [PACING]: {spoken_wc} spoken words on a single still frame "
                     f"(limit {max_words_per_scene}; consider splitting to keep 3-6s animatic visual beats)"
                 )
+            if spoken_wc > 18:
+                heavy_word_run.append(num)
+                if len(heavy_word_run) == 3:
+                    warnings.append(
+                        f"Scenes {heavy_word_run[0]:02d}-{heavy_word_run[-1]:02d} [PACING-RUN]: 3+ consecutive scenes "
+                        "exceed 18 spoken words (~18+s of heavy static holds; insert a brisk reactive cut or quiet beat)"
+                    )
+            else:
+                heavy_word_run.clear()
+
+            if speaker and speaker != "narrator" and speaker not in formal_speakers:
+                st = speaker_contraction_stats.setdefault(speaker, [0, 0, 0])
+                st[0] += 1
+                st[1] += len(CONTRACTED_RE.findall(clean_tts_text))
+                st[2] += len(UNCONTRACTED_RE.findall(clean_tts_text))
 
         # 2. Resolve cameraZone / statePlateId & CLOSE v5 zero-plate loophole
         camera_zone = str((vs.get("cameraZone") if vs else None) or sc.get("cameraZone") or "").strip()
@@ -624,14 +755,30 @@ def lint_episode(
 
     _flush_diversity_run()
 
-    # Episode-level dialogue ratio check (for multi-character casts, AI/co-written only)
-    if not is_user_written and has_multi_cast and len(scenes) >= 8:
-        ratio = dialogue_scenes / len(scenes)
-        if ratio < min_dialogue_ratio:
-            warnings.append(
-                f"Episode [DIALOGUE-RATIO]: only {dialogue_scenes}/{len(scenes)} scenes ({ratio:.0%}) "
-                f"use non-narrator speakers (target >= {min_dialogue_ratio:.0%} for lively multi-character episodes)"
-            )
+    # Episode-level dialogue ratio, cadence variety, and contraction checks (AI/co-written only)
+    if not is_user_written:
+        if has_multi_cast and len(scenes) >= 8:
+            ratio = dialogue_scenes / len(scenes)
+            if ratio < min_dialogue_ratio:
+                warnings.append(
+                    f"Episode [DIALOGUE-RATIO]: only {dialogue_scenes}/{len(scenes)} scenes ({ratio:.0%}) "
+                    f"use non-narrator speakers (target >= {min_dialogue_ratio:.0%} for lively multi-character episodes)"
+                )
+        if len(scene_word_counts) >= 10:
+            mean_w = sum(scene_word_counts) / len(scene_word_counts)
+            var_w = sum((w - mean_w) ** 2 for w in scene_word_counts) / len(scene_word_counts)
+            if (var_w ** 0.5) < 2.2:
+                warnings.append(
+                    f"Episode [CADENCE-FLATLINE]: spoken word-count stdev is {var_w ** 0.5:.2f} (<2.2); "
+                    "vary short reactive/quiet beats against longer beats for natural musical rhythm"
+                )
+        for spk, (n_lines, n_contr, n_uncontr) in speaker_contraction_stats.items():
+            if n_lines >= 5 and n_uncontr >= 3 and n_uncontr > n_contr:
+                warnings.append(
+                    f"Episode [LOW-CONTRACTIONS]: speaker '{spk}' has {n_uncontr} uncontracted forms vs "
+                    f"{n_contr} contractions across {n_lines} lines (use contractions for natural speech, "
+                    "or set formalRegister: true in story_config.json)"
+                )
 
     return errors, warnings
 

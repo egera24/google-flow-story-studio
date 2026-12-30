@@ -425,8 +425,14 @@ def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
     out_lines: list[str] = []
     idx = 1
     for start_s, end_s, raw_text in cues:
-        # Strip any inline Orpheus emotion tags (<gasp>, <sigh>, <chuckle>, etc.) from visible YouTube captions
-        text = re.sub(r"<[a-zA-Z_]+>\s*", "", raw_text).strip()
+        # Strip inline Orpheus/Chatterbox emotion tags (<gasp>, <clear throat>, [sigh], etc.) from YouTube captions
+        text = re.sub(r"<[a-zA-Z_ ]+>\s*", "", raw_text)
+        text = re.sub(
+            r"\[(?:gasp|sigh|chuckle|laugh|groan|sniff|sniffle|cough|yawn|shush|clear throat)\]\s*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
         chunks = wrap_caption_chunks(text)
         total_chars = sum(len(c) for c in chunks) or 1
         cur_t = start_s

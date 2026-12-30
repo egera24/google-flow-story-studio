@@ -814,5 +814,120 @@ class TestFlowTrash(unittest.TestCase):
             self.assertEqual(h_before, h_after)
 
 
+class TestWritingAndTTSLints(unittest.TestCase):
+    def test_write_srt_strips_multiword_and_bracket_tags(self) -> None:
+        import export_video
+
+        with tempfile.TemporaryDirectory() as td:
+            out_srt = Path(td) / "test.srt"
+            export_video.write_srt(
+                [(0.0, 3.0, "<clear throat> [gasp] Hold on, check the door.")],
+                out_srt,
+            )
+            body = out_srt.read_text(encoding="utf-8")
+            self.assertNotIn("<clear throat>", body)
+            self.assertNotIn("[gasp]", body)
+            self.assertIn("Hold on, check the door.", body)
+
+    def test_new_tts_and_dialogue_craft_linters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "assets").mkdir(parents=True, exist_ok=True)
+            plate_path = root / "assets" / "plate.jpg"
+            plate_path.write_bytes(b"\xff\xd8\xff\xd9")
+            ref_wav = root / "assets" / "clone.wav"
+            ref_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            cfg = {
+                "projectTitle": "Lint Craft Test",
+                "flowWorkspace": {
+                    "prefix": "STORY",
+                    "storySlug": "LINT-CRAFT",
+                    "season": 1,
+                    "projectGranularity": "per_season",
+                    "libraryProject": {"title": "STORY | LINT-CRAFT | 00-LIB", "url": "https://flow.google.com/project/lib"},
+                    "productionProject": {"title": "STORY | LINT-CRAFT | S01", "url": "https://flow.google.com/project/s01"},
+                },
+                "audio": {
+                    "engine": "orpheus",
+                    "orpheusCast": {
+                        "narrator": {"voice": "dan"},
+                        "hero": {"voice": "zac"},
+                        "elder": {"voice": "leo", "voiceCloneRef": "assets/clone.wav"},
+                    },
+                },
+                "setMaps": {
+                    "room": {
+                        "cameraZones": {
+                            "wide": {"flowName": "PLATE_Wide", "localImage": "assets/plate.jpg"}
+                        }
+                    }
+                },
+                "anchors": {
+                    "characters": [
+                        {"id": "hero", "flowName": "CHAR_Hero", "localImage": "assets/plate.jpg"},
+                        {"id": "elder", "flowName": "CHAR_Elder", "localImage": "assets/plate.jpg"},
+                    ],
+                    "props": [],
+                    "locations": [],
+                },
+            }
+            ep_dir = root / "episodes" / "ep01"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            ep = {
+                "number": 1,
+                "title": "Ep 1",
+                "scenes": [
+                    {
+                        "scene": 1,
+                        "cameraZone": "wide",
+                        "speaker": "hero",
+                        "text": "<gasp> Wait?!",
+                        "speechText": "Wait?!",
+                        "anchors": ["hero"],
+                        "prompt": "2D illustration of hero.",
+                    },
+                    {
+                        "scene": 2,
+                        "cameraZone": "wide",
+                        "speaker": "narrator",
+                        "text": "It wasn't just a lock; it was a trap in Room 4B.",
+                        "speechText": "It wasn't just a lock; it was a trap in Room 4B.",
+                        "anchors": ["hero"],
+                        "prompt": "2D illustration of room.",
+                    },
+                    {
+                        "scene": 3,
+                        "cameraZone": "wide",
+                        "speaker": "hero",
+                        "text": "Well, that just happened — wait — stop.",
+                        "anchors": ["hero"],
+                        "prompt": "2D illustration of hero.",
+                    },
+                    {
+                        "scene": 4,
+                        "cameraZone": "wide",
+                        "speaker": "elder",
+                        "text": "Stay quiet.",
+                        "speechText": "<shush> Stay quiet and listen to the hallway.",
+                        "anchors": ["elder"],
+                        "prompt": "2D illustration of elder.",
+                    },
+                ],
+            }
+            (root / "story_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (ep_dir / "episode.json").write_text(json.dumps(ep), encoding="utf-8")
+
+            errs, warns = lint_prompts.lint_episode(root, "ep01")
+            self.assertTrue(any("CAPTION-TAG-LEAK" in e for e in errs), errs)
+            self.assertTrue(any("chained em-dashes" in e for e in errs), errs)
+            self.assertTrue(any("TTS-STACKED-PUNCT" in w for w in warns), warns)
+            self.assertTrue(any("TTS-SHORT" in w for w in warns), warns)
+            self.assertTrue(any("TTS-NSW" in w for w in warns), warns)
+            self.assertTrue(any("AI-TELL-ANTITHESIS" in w for w in warns), warns)
+            self.assertTrue(any("QUIP-CLICHE" in w for w in warns), warns)
+            self.assertFalse(any("Scene 04 [TTS-TAG]" in w for w in warns), warns)
+
+
 if __name__ == "__main__":
     unittest.main()
