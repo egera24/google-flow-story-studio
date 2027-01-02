@@ -1094,9 +1094,12 @@ def run_local_edit(
             "branch from a clean root image in _trash/ or _qa/ to prevent VAE drift."
         )
 
+    import hashlib
+
     staged_png = _stage_lossless_edit_png(source_path, qa_dir, scene_num)
     staged_stem = staged_png.stem
     ref_list = [r.strip() for r in (refs or []) if r.strip()]
+    edit_prompt_hash = hashlib.sha256((prompt_text or "").encode("utf-8")).hexdigest()[:16]
 
     if dry_run:
         return {
@@ -1232,6 +1235,7 @@ def run_local_edit(
                             action="flow_local_edit",
                             resolution=resolution,
                             attachments=att_names,
+                            prompt_hash=edit_prompt_hash,
                             outcome="downloaded",
                             kept_as_best=True,
                             archived_path=archived_rel,
@@ -1255,6 +1259,7 @@ def run_local_edit(
                     action="flow_local_edit",
                     resolution=resolution,
                     attachments=att_names,
+                    prompt_hash=edit_prompt_hash,
                     outcome=logged_outcome,
                     defect_codes=[defect_code],
                     trigger=trigger,
