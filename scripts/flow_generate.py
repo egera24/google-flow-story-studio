@@ -9,7 +9,10 @@ Safety & Fail-Closed Invariants:
   - Human-paced, single-tab reuse on `productionProjectUrl`.
   - Never bypasses login walls, CAPTCHAs, or anti-bot challenges (stops immediately with 1 screenshot).
   - Stashes any overwritten local file via `flow_trash.stash_image()` before replacing.
-  - Logs EVERY attempt via `flow_telemetry.append_attempt()` before deleting pixel-less error cards.
+  - Logs EVERY attempt via `flow_telemetry.append_attempt()`, using normalized error-card fingerprint
+    set-diffing so stale failed cards never trigger false positives or risky DOM deletions.
+  - Automatically retries once at 0 LLM tokens with word-boundary `ipSafeAliases` sanitization on
+    confirmed IP blocks before escalating to the `browser` subagent.
   - Any scene hitting an unrecognized DOM state or missing attachment is recorded in `escalated_scenes`
     with a diagnostic screenshot so `MAIN` can fall back to the `browser` subagent ONLY for that scene.
 
@@ -63,7 +66,7 @@ USAGE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 FAILED_CARD_HEADER_RE = re.compile(
-    r"^\s*(?:warning\s+)?(failed|sikertelen|fehlgeschlagen|échec|error)\b",
+    r"^(?:[\W_]*|warning|warning_amber|error|error_outline|report|report_problem|info)?\s*(failed|sikertelen|fehlgeschlagen|échec|error)\b",
     re.IGNORECASE,
 )
 CHALLENGE_RE = re.compile(
@@ -71,11 +74,23 @@ CHALLENGE_RE = re.compile(
     re.IGNORECASE,
 )
 GENERATE_BTN_RE = re.compile(
-    r"(arrow_forward|send|generate|create|létrehoz|generál|erstellen|generar|créer)",
+    r"(arrow_forward|send|generate|létrehoz|generál|erstellen|generar|créer)",
     re.IGNORECASE,
 )
 DOWNLOAD_RE = re.compile(
     r"(download|letölt|herunterladen|descargar|télécharger|scarica)",
+    re.IGNORECASE,
+)
+ADD_TO_PROMPT_RE = re.compile(
+    r"(add to prompt|hozzáadás|zum prompt|añadir|ajouter|aggiungi)",
+    re.IGNORECASE,
+)
+NO_ASSETS_RE = re.compile(
+    r"(no assets found|no results|nincs találat|keine assets|sin resultados|aucun)",
+    re.IGNORECASE,
+)
+MODEL_FAMILY_RE = re.compile(
+    r"(nano banana|imagen|veo)",
     re.IGNORECASE,
 )
 
@@ -121,34 +136,80 @@ def get_grid_image_srcs_ordered(page: Any) -> list[str]:
     return list(srcs or [])
 
 
-def _snapshot_failed_cards(page: Any) -> list[str]:
-    """Returns visible grid card text snippets whose header starts with 'Failed' (ignoring prompt text)."""
+def _card_fingerprint(text: str) -> str:
+    """Stable normalized fingerprint for a failed card so set-diffing ignores stale grid cards."""
+    norm = re.sub(r"\s+", " ", (text or "").strip()).lower()
+    return norm[:240]
+
+
+def _snapshot_failed_cards(page: Any, max_y: float | None = None) -> list[tuple[str, str]]:
+    """Returns leaf-most visible grid error cards as [(fingerprint, text)], ignoring icon-only lines."""
     try:
         cards = page.evaluate(
-            """() => {
-                const out = [];
-                const seen = new Set();
-                const els = document.querySelectorAll('div, article, section');
+            """(maxY) => {
+                const iconOnly = /^(?:[\\W_]+|warning|warning_amber|error|error_outline|report|report_problem|info|refresh|undo|delete|delete_outline|close)$/i;
+                const failHdr = /^(?:failed|sikertelen|fehlgeschlagen|échec|error)\\b/i;
+                const ipOrQuota = /(can['’]t generate|couldn['’]t generate|third-party content|content providers|usage limit|quota|too many requests|rate limit|try a different prompt|violat|policy|guideline)/i;
+                const els = Array.from(document.querySelectorAll('div, article, section'));
+                const matched = [];
                 for (const el of els) {
                     const r = el.getBoundingClientRect();
-                    if (r.width < 180 || r.height < 80 || r.y > 720) continue;
+                    if (r.width < 180 || r.height < 60) continue;
+                    if (maxY && r.y >= maxY) continue;
                     const txt = (el.innerText || '').trim();
-                    if (!txt || txt.length > 600) continue;
-                    const firstLine = txt.split(/\\r?\\n/)[0].trim();
-                    if (/^(?:warning\\s+)?(failed|sikertelen|fehlgeschlagen|échec|error)\\b/i.test(firstLine)) {
-                        const key = txt.slice(0, 140);
-                        if (!seen.has(key)) {
-                            seen.add(key);
-                            out.push(txt);
-                        }
+                    if (!txt || txt.length > 2000) continue;
+                    const lines = txt.split(/\\r?\\n/).map(s => s.trim()).filter(s => s && !iconOnly.test(s));
+                    if (!lines.length) continue;
+                    const head = lines.slice(0, 3).join(' ');
+                    if (failHdr.test(lines[0]) || (lines.length > 1 && failHdr.test(lines[1])) || ipOrQuota.test(head)) {
+                        matched.push({ el, txt });
+                    }
+                }
+                // Keep leaf-most matching containers only (drop outer wrappers containing a matched child)
+                const leaves = matched.filter(m => !matched.some(o => o.el !== m.el && m.el.contains(o.el)));
+                const out = [];
+                const seen = new Set();
+                for (const item of leaves) {
+                    const key = item.txt.replace(/\\s+/g, ' ').trim().toLowerCase().slice(0, 240);
+                    if (!seen.has(key)) {
+                        seen.add(key);
+                        out.push([key, item.txt]);
                     }
                 }
                 return out;
-            }"""
+            }""",
+            max_y,
         )
-        return list(cards or [])
+        return [(str(fp), str(txt)) for fp, txt in (cards or [])]
     except Exception:
         return []
+
+
+def _sanitize_prompt_for_ip(prompt: str, aliases: dict[str, str]) -> tuple[str, list[str]]:
+    """Applies word-boundary IP-safe replacements to scene prose ONLY (longer phrases first)."""
+    if not prompt or not aliases:
+        return prompt, []
+    out = prompt
+    applied: list[str] = []
+    # Sort longest keys first so 'gingerbread man' replaces before 'gingerbread'
+    for src_term in sorted(aliases.keys(), key=lambda k: len(k), reverse=True):
+        dst_term = str(aliases[src_term] or "").strip()
+        src_clean = str(src_term or "").strip()
+        if not src_clean or not dst_term:
+            continue
+        pat = re.compile(rf"\b{re.escape(src_clean)}\b", re.IGNORECASE)
+        new_out, count = pat.subn(dst_term, out)
+        if count > 0:
+            out = new_out
+            applied.append(f"{src_clean}->{dst_term}({count})")
+    return out, applied
+
+
+def _has_prior_download(project_dir: Path, ep_id: str, scene_num: int) -> bool:
+    for _, rec in load_generation_records(project_dir, ep_id):
+        if int(rec.get("scene", -1)) == scene_num and rec.get("outcome") == "downloaded":
+            return True
+    return False
 
 
 def _classify_error_text(text: str) -> tuple[str, str]:
@@ -169,15 +230,16 @@ def _cleanup_profile_chrome(profile_dir: Path) -> None:
     prof_str = str(profile_dir.resolve())
     try:
         if os.name == "nt":
+            esc = re.escape(prof_str).replace("'", "''")
             ps = (
-                f"$p = '{prof_str.replace(chr(39), chr(39)*2)}'; "
+                f"$rx = '--user-data-dir=\"?{esc}(\"|\\s|$)'; "
                 "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" "
-                "| Where-Object { $_.CommandLine -like ('*' + $p + '*') } "
+                "| Where-Object { $_.CommandLine -match $rx } "
                 "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
             )
             subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=10, check=False)
         else:
-            subprocess.run(["pkill", "-f", f"--user-data-dir={prof_str}"], timeout=5, check=False)
+            subprocess.run(["pkill", "-f", f"--user-data-dir={prof_str}($|[[:space:]])"], timeout=5, check=False)
     except Exception:
         pass
 
@@ -283,16 +345,41 @@ class FlowPageDriver:
                     continue
         return None
 
-    def clear_existing_attachments(self) -> None:
-        """Removes leftover attachment chips strictly inside the bottom prompt composer (never grid cards)."""
-        pbox = None
+    def _composer_top_y(self) -> float:
+        """Returns the Y coordinate of the prompt composer top edge (fallback 680 on 1440x900)."""
         try:
             pb = self.find_prompt_box()
             if pb is not None:
                 pbox = pb.bounding_box()
+                if pbox:
+                    return float(pbox["y"])
         except Exception:
-            pbox = None
-        min_y = max(680.0, (pbox["y"] - 80.0) if pbox else 680.0)
+            pass
+        return 740.0
+
+    def _count_composer_chips(self) -> int:
+        """Counts currently visible attachment remove chips inside the bottom prompt composer."""
+        min_y = max(500.0, self._composer_top_y() - 90.0)
+        count = 0
+        try:
+            chips = self.page.locator("button[aria-label*='Remove' i], button[aria-label*='Delete' i]")
+            for idx in range(chips.count()):
+                btn = chips.nth(idx)
+                try:
+                    if not btn.is_visible():
+                        continue
+                    box = btn.bounding_box()
+                    if box and box["y"] >= min_y:
+                        count += 1
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return count
+
+    def clear_existing_attachments(self) -> None:
+        """Removes leftover attachment chips strictly inside the bottom prompt composer (never grid cards)."""
+        min_y = max(500.0, self._composer_top_y() - 90.0)
         chips = self.page.locator("button[aria-label*='Remove' i], button[aria-label*='Delete' i]")
         for _ in range(min(chips.count(), 6)):
             removed = False
@@ -315,6 +402,7 @@ class FlowPageDriver:
 
     def _find_settings_pill(self) -> Any:
         """Locates the bottom composer settings pill (e.g. 'Nano Banana 3 ... x1')."""
+        min_y = max(500.0, self._composer_top_y() - 60.0)
         btns = self.page.locator("button")
         for i in range(btns.count()):
             b = btns.nth(i)
@@ -322,7 +410,7 @@ class FlowPageDriver:
                 if not b.is_visible():
                     continue
                 bb = b.bounding_box()
-                if not bb or bb["y"] < 680:
+                if not bb or bb["y"] < min_y:
                     continue
                 txt = (b.inner_text() or "").strip()
                 if re.search(r"(nano banana|imagen|veo|x[1-4])", txt, re.IGNORECASE):
@@ -336,22 +424,21 @@ class FlowPageDriver:
         desired_model: str = "Nano Banana 3",
         desired_outputs: str = "x1",
         desired_thinking: str | None = None,
+        desired_aspect_ratio: str | None = "16:9",
     ) -> tuple[bool, str]:
-        """Verifies Image-only, x1 outputs, and desired model on Flow's composer pill once per session."""
+        """Verifies Image-only, aspectRatio, x1 outputs, optional thinking, and desired model on Flow's composer pill."""
         pill = self._find_settings_pill()
         if pill is None:
             return False, "unknown"
         cur_pill = re.sub(r"\s+", " ", (pill.inner_text() or "").strip())
         already_model = desired_model.lower() in cur_pill.lower()
         already_out = desired_outputs.lower() in cur_pill.lower()
-        if already_model and already_out and not desired_thinking:
-            return True, desired_model
 
         pill_box = pill.bounding_box() or {"y": 800.0}
         pill_y = float(pill_box["y"])
-        # Popover sits strictly above the bottom pill and below the top header (y > 200)
-        pop_min_y = max(200.0, pill_y - 520.0)
-        pop_max_y = pill_y - 20.0
+        # Popover sits strictly above the bottom pill and below the top header (y > 160)
+        pop_min_y = max(160.0, pill_y - 540.0)
+        pop_max_y = pill_y - 16.0
 
         def _in_popover(bb: dict[str, float] | None) -> bool:
             return bool(bb and pop_min_y <= bb["y"] < pop_max_y)
@@ -370,6 +457,29 @@ class FlowPageDriver:
                         break
                 except Exception:
                     continue
+
+            # Ensure desired aspect ratio (e.g. 16:9 / Landscape) strictly inside popover
+            if desired_aspect_ratio:
+                ratio_candidates = [desired_aspect_ratio]
+                if desired_aspect_ratio == "16:9":
+                    ratio_candidates.append("Landscape")
+                elif desired_aspect_ratio == "9:16":
+                    ratio_candidates.append("Portrait")
+                for rc in ratio_candidates:
+                    r_btns = self.page.locator(f"button:has-text('{rc}'), [role='tab']:has-text('{rc}')")
+                    clicked_ratio = False
+                    for i in range(r_btns.count()):
+                        rb = r_btns.nth(i)
+                        try:
+                            if rb.is_visible() and _in_popover(rb.bounding_box()):
+                                rb.click()
+                                time.sleep(0.25)
+                                clicked_ratio = True
+                                break
+                        except Exception:
+                            continue
+                    if clicked_ratio:
+                        break
 
             # Ensure desired outputs (e.g. x1) strictly inside popover
             out_btns = self.page.locator(f"button:text-is('{desired_outputs}')")
@@ -396,7 +506,7 @@ class FlowPageDriver:
                     except Exception:
                         continue
 
-            # Select desired model if not already active — ONLY click controls inside popover
+            # Select desired model if not already active — model-agnostic popover dropdown
             if not already_model:
                 def _find_popover_match(text_needle: str) -> Any:
                     locs = self.page.locator(
@@ -411,10 +521,24 @@ class FlowPageDriver:
                             continue
                     return None
 
+                def _find_inner_model_dropdown() -> Any:
+                    for sel in ("[role='combobox']", "button[aria-haspopup='listbox']", "button[aria-haspopup='menu']", "button"):
+                        locs = self.page.locator(sel)
+                        for idx in range(locs.count()):
+                            el = locs.nth(idx)
+                            try:
+                                if not (el.is_visible() and _in_popover(el.bounding_box())):
+                                    continue
+                                txt = (el.inner_text() or "").strip()
+                                if sel != "button" or MODEL_FAMILY_RE.search(txt):
+                                    return el
+                            except Exception:
+                                continue
+                    return None
+
                 opt = _find_popover_match(desired_model)
                 if opt is None:
-                    # Open the INNER model dropdown inside the popover (NOT the bottom pill!)
-                    dd = _find_popover_match("Nano Banana")
+                    dd = _find_inner_model_dropdown()
                     if dd is not None:
                         dd.click()
                         time.sleep(0.45)
@@ -426,7 +550,9 @@ class FlowPageDriver:
             self.page.keyboard.press("Escape")
             time.sleep(0.35)
             after_pill = re.sub(r"\s+", " ", (pill.inner_text() or "").strip())
-            return desired_model.lower() in after_pill.lower(), after_pill or cur_pill
+            ok_model = desired_model.lower() in after_pill.lower()
+            ok_out = desired_outputs.lower() in after_pill.lower()
+            return (ok_model and ok_out), after_pill or cur_pill
         except Exception:
             try:
                 self.page.keyboard.press("Escape")
@@ -522,28 +648,43 @@ class FlowPageDriver:
         return False
 
     def _click_first_picker_result(self, fname: str) -> bool:
-        """Clicks 'Add to prompt' for the auto-selected search result in Google Flow's picker."""
+        """Clicks localized 'Add to prompt' for the auto-selected search result in Google Flow's picker."""
         try:
-            add_confirm = self.page.locator("button:has-text('Add to prompt')").first
-            if add_confirm.count() > 0 and add_confirm.is_visible():
-                add_confirm.click()
-                time.sleep(0.8)
-                return True
+            btns = self.page.locator("button")
+            for i in range(btns.count()):
+                b = btns.nth(i)
+                try:
+                    if not b.is_visible():
+                        continue
+                    txt = (b.inner_text() or "").strip()
+                    if ADD_TO_PROMPT_RE.search(txt):
+                        b.click()
+                        time.sleep(0.8)
+                        return True
+                except Exception:
+                    continue
         except Exception:
             pass
         return False
 
     def _wait_picker_results(self, sbox: dict[str, float], timeout_s: float = 8.0) -> str:
-        """Waits past Flow's search loading spinner until 'Add to prompt' appears or 'No assets found' appears."""
+        """Waits past Flow's search debounce/spinner until 'Add to prompt' or 'No assets found' appears."""
+        # Brief debounce so a stale 'Add to prompt' button from the previous query finishes clearing
+        time.sleep(0.45)
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             try:
-                no_a = self.page.locator("text=/no assets found/i")
-                if no_a.count() > 0 and no_a.first.is_visible():
+                body_txt = (self.page.locator("[role='dialog']").first.inner_text(timeout=500) if self.page.locator("[role='dialog']").count() > 0 else "") or ""
+                if body_txt and NO_ASSETS_RE.search(body_txt):
                     return "empty"
-                add_btn = self.page.locator("button:has-text('Add to prompt')")
-                if add_btn.count() > 0 and add_btn.first.is_visible():
-                    return "results"
+                btns = self.page.locator("button")
+                for i in range(btns.count()):
+                    b = btns.nth(i)
+                    try:
+                        if b.is_visible() and ADD_TO_PROMPT_RE.search((b.inner_text() or "").strip()):
+                            return "results"
+                    except Exception:
+                        continue
             except Exception:
                 pass
             time.sleep(0.3)
@@ -558,6 +699,8 @@ class FlowPageDriver:
         if not attachment_manifest:
             return True, "no_refs"
 
+        min_y = max(500.0, self._composer_top_y() - 40.0)
+
         def _find_composer_add_btn() -> Any:
             btns = self.page.locator("button")
             for i in range(btns.count()):
@@ -566,7 +709,7 @@ class FlowPageDriver:
                     if not b.is_visible():
                         continue
                     box = b.bounding_box()
-                    if not box or box["y"] < 720:
+                    if not box or box["y"] < min_y:
                         continue
                     txt = (b.inner_text() or "").strip().lower()
                     aria = (b.get_attribute("aria-label") or "").lower()
@@ -584,6 +727,7 @@ class FlowPageDriver:
             role = str(ref.get("role") or "").strip().lower()
             if not fname:
                 continue
+            chips_before = self._count_composer_chips()
             try:
                 search_inp = self._find_picker_search_input()
                 if search_inp is None:
@@ -622,6 +766,11 @@ class FlowPageDriver:
                 if not self._click_first_picker_result(fname):
                     return False, f"REF_CLICK_ERR: found results for '{fname}' but could not click asset card"
                 time.sleep(0.5)
+                # Verify chip count incremented (best-effort; only fail if chips are detectable and didn't grow)
+                if chips_before > 0 and self._count_composer_chips() <= chips_before:
+                    time.sleep(0.5)
+                    if self._count_composer_chips() <= chips_before:
+                        return False, f"REF_VERIFY_ERR: clicked add for '{fname}' but composer attachment count did not increase"
             except Exception as exc:
                 return False, f"ATTACH_ERR ({fname}): {exc}"
 
@@ -669,9 +818,11 @@ class FlowPageDriver:
         before_srcs: set[str],
         timeout_s: float,
         *,
-        before_failed_count: int = 0,
+        before_failed_fps: set[str] | None = None,
     ) -> tuple[str, str]:
-        """Polls Flow grid in DOM order for a newly rendered HTTPS image or a Failed/IP/usage-limit card."""
+        """Polls Flow grid in DOM order for a newly rendered HTTPS image or a newly appeared Failed/IP/usage-limit card."""
+        seen_failed = set(before_failed_fps or ())
+        composer_y = self._composer_top_y()
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             time.sleep(1.5)
@@ -685,10 +836,11 @@ class FlowPageDriver:
                     time.sleep(1.5)
                     return "downloaded", new_https[0]
 
-                # Check for newly appeared in-grid 'Failed' cards (instant ~3s detection)
-                cur_failed = _snapshot_failed_cards(self.page)
-                if len(cur_failed) > before_failed_count:
-                    return _classify_error_text(cur_failed[0])
+                # Check for newly appeared in-grid Failed/IP/usage-limit cards via fingerprint set-diff
+                cur_failed = _snapshot_failed_cards(self.page, max_y=composer_y)
+                for fp, txt in cur_failed:
+                    if fp not in seen_failed:
+                        return _classify_error_text(txt)
 
                 # Also check explicit alert/toast banners
                 alerts = self.page.locator("[role='alert'], [data-status='error'], .error")
@@ -701,9 +853,82 @@ class FlowPageDriver:
                     raise
         return "ui_error", f"TIMEOUT after {int(timeout_s)}s waiting for Flow image"
 
-    def download_image(self, img_src: str, dest_path: Path, resolution: str) -> tuple[bool, str]:
-        """Downloads rendered image via authenticated context request and normalizes to true JPEG when saving .jpg."""
+    def _try_download_2k_via_ui(self, img_src: str, dest_path: Path) -> tuple[bool, int, int]:
+        """Attempts Flow's Download -> 2K menu on the matching grid card when direct fetch is <1800px wide."""
         try:
+            # Hover the target image card to reveal its Download button
+            imgs = self.page.locator("img")
+            target_img = None
+            for i in range(imgs.count()):
+                el = imgs.nth(i)
+                try:
+                    if (el.get_attribute("src") or "") == img_src and el.is_visible():
+                        target_img = el
+                        break
+                except Exception:
+                    continue
+            if target_img is None:
+                return False, 0, 0
+            target_img.hover()
+            time.sleep(0.45)
+            box = target_img.bounding_box()
+            if not box:
+                return False, 0, 0
+            # Locate Download icon/button overlapping the card's bounding box
+            btns = self.page.locator("button")
+            dl_btn = None
+            for i in range(btns.count()):
+                b = btns.nth(i)
+                try:
+                    if not b.is_visible():
+                        continue
+                    bb = b.bounding_box()
+                    if not bb:
+                        continue
+                    if not (box["x"] - 10 <= bb["x"] <= box["x"] + box["width"] + 10 and box["y"] - 10 <= bb["y"] <= box["y"] + box["height"] + 10):
+                        continue
+                    txt = (b.inner_text() or "").strip()
+                    aria = (b.get_attribute("aria-label") or "").strip()
+                    if DOWNLOAD_RE.search(txt) or DOWNLOAD_RE.search(aria):
+                        dl_btn = b
+                        break
+                except Exception:
+                    continue
+            if dl_btn is None:
+                return False, 0, 0
+            dl_btn.click()
+            time.sleep(0.45)
+            opt_2k = self.page.locator("[role='menuitem']:has-text('2K'), button:has-text('2K')").first
+            if opt_2k.count() == 0 or not opt_2k.is_visible():
+                self.page.keyboard.press("Escape")
+                return False, 0, 0
+            with self.page.expect_download(timeout=45000) as dl_info:
+                opt_2k.click()
+            dl = dl_info.value
+            tmp_raw = dest_path.with_suffix(".dl2k.tmp")
+            dl.save_as(str(tmp_raw))
+            from PIL import Image
+            with Image.open(tmp_raw) as im:
+                w, h = im.size
+                if dest_path.suffix.lower() in (".jpg", ".jpeg"):
+                    im.convert("RGB").save(dest_path, format="JPEG", quality=95, subsampling=0)
+                else:
+                    im.save(dest_path)
+            tmp_raw.unlink(missing_ok=True)
+            return True, w, h
+        except Exception:
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False, 0, 0
+
+    def download_image(self, img_src: str, dest_path: Path, resolution: str) -> tuple[bool, str]:
+        """Downloads rendered image via authenticated request, verifies actual WxH via Pillow, and guards 2K requests."""
+        try:
+            from io import BytesIO
+            from PIL import Image
+
             resp = self.ctx.request.get(img_src, timeout=45000)
             if not resp.ok:
                 return False, f"HTTP {resp.status} fetching rendered image"
@@ -711,17 +936,22 @@ class FlowPageDriver:
             if len(data) < 8192:
                 return False, f"Downloaded payload too small ({len(data)} bytes)"
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest_path.with_suffix(dest_path.suffix + ".tmp")
-            if dest_path.suffix.lower() in (".jpg", ".jpeg"):
-                from io import BytesIO
-                from PIL import Image
 
-                with Image.open(BytesIO(data)) as im:
+            with Image.open(BytesIO(data)) as im:
+                w, h = im.size
+                if resolution.lower() == "2k" and w < 1800:
+                    ok_2k, w2, h2 = self._try_download_2k_via_ui(img_src, dest_path)
+                    if ok_2k and w2 >= 1800:
+                        return True, f"saved ({dest_path.stat().st_size:,} B, {w2}x{h2}, res=2k)"
+                    return False, f"2K_RESOLUTION_UNAVAILABLE: direct grid image is {w}x{h} (<1800px) and 2K UI menu download unavailable"
+
+                tmp = dest_path.with_suffix(dest_path.suffix + ".tmp")
+                if dest_path.suffix.lower() in (".jpg", ".jpeg"):
                     im.convert("RGB").save(tmp, format="JPEG", quality=95, subsampling=0)
-            else:
-                tmp.write_bytes(data)
-            tmp.replace(dest_path)
-            return True, f"saved ({dest_path.stat().st_size:,} B, res={resolution})"
+                else:
+                    tmp.write_bytes(data)
+                tmp.replace(dest_path)
+            return True, f"saved ({dest_path.stat().st_size:,} B, {w}x{h}, res={resolution})"
         except Exception as exc:
             return False, f"DOWNLOAD_ERR: {exc}"
 
@@ -738,30 +968,38 @@ def _open_flow_session(
     desired_model: str,
     desired_outputs: str = "x1",
     desired_thinking: str | None = None,
+    desired_aspect_ratio: str | None = "16:9",
 ) -> tuple[Any, Any, FlowPageDriver, str]:
     """Launches Chrome persistent context, opens prod_url, and verifies session-start flowSettings."""
     ctx = launch_context(playwright_obj, profile_dir, headless=headless, channel=channel)
-    page = ctx.pages[0] if ctx.pages else ctx.new_page()
-    driver = FlowPageDriver(page, ctx, diag_dir=diag_dir, pace_sec=pace_sec)
-    page.goto(prod_url, wait_until="domcontentloaded", timeout=60000)
     try:
-        page.wait_for_selector("header, [role='banner']", timeout=25000)
-    except Exception:
-        pass
-    time.sleep(2.5)
-    ok_settings, active_model = driver.ensure_flow_settings(
-        desired_model=desired_model,
-        desired_outputs=desired_outputs,
-        desired_thinking=desired_thinking,
-    )
-    if not ok_settings:
-        shot = driver.save_diagnostic("fatal_model_mismatch")
-        ctx.close()
-        raise RuntimeError(
-            f"MODEL_MISMATCH: failed to lock Flow model to '{desired_model}' (active pill='{active_model}'). "
-            f"Refusing to silently generate on wrong model. Diagnostic: {shot}"
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        driver = FlowPageDriver(page, ctx, diag_dir=diag_dir, pace_sec=pace_sec)
+        page.goto(prod_url, wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.wait_for_selector("header, [role='banner']", timeout=25000)
+        except Exception:
+            pass
+        time.sleep(2.5)
+        ok_settings, active_model = driver.ensure_flow_settings(
+            desired_model=desired_model,
+            desired_outputs=desired_outputs,
+            desired_thinking=desired_thinking,
+            desired_aspect_ratio=desired_aspect_ratio,
         )
-    return ctx, page, driver, active_model
+        if not ok_settings:
+            shot = driver.save_diagnostic("fatal_model_mismatch")
+            raise RuntimeError(
+                f"MODEL_MISMATCH: failed to lock Flow settings to model='{desired_model}', outputs='{desired_outputs}' "
+                f"(active pill='{active_model}'). Refusing to silently generate on wrong settings. Diagnostic: {shot}"
+            )
+        return ctx, page, driver, active_model
+    except Exception:
+        try:
+            ctx.close()
+        except Exception:
+            pass
+        raise
 
 
 def _stage_lossless_edit_png(source_path: Path, qa_dir: Path, scene_num: int) -> Path:
@@ -807,8 +1045,13 @@ def run_batch(
     )
     cfg_doc = json.loads((project_dir / "story_config.json").read_text(encoding="utf-8-sig")) if (project_dir / "story_config.json").exists() else {}
     flow_cfg = manifest.get("flowSettings") or cfg_doc.get("flowSettings") or {}
+    cfg_flow = cfg_doc.get("flowSettings") or {}
     desired_model = str(model_override or flow_cfg.get("model") or "Nano Banana 3").strip()
     desired_outputs = f"x{int(flow_cfg.get('outputs') or 1)}"
+    desired_aspect_ratio = str(flow_cfg.get("aspectRatio") or cfg_flow.get("aspectRatio") or "16:9").strip()
+    desired_thinking = str(flow_cfg.get("thinking") or cfg_flow.get("thinking") or "").strip() or None
+    effective_fallback = fallback_model or str(flow_cfg.get("fallbackModel") or cfg_flow.get("fallbackModel") or "").strip() or None
+    ip_safe_aliases = dict(cfg_flow.get("ipSafeAliases") or flow_cfg.get("ipSafeAliases") or {})
     lib_title = str((((cfg_doc.get("flowWorkspace") or {}).get("libraryProject") or {}).get("title")) or "00-LIB")
 
     results_path = project_dir / "episodes" / ep_id / "_qa" / "generation_results.json"
@@ -821,7 +1064,9 @@ def run_batch(
             "dryRun": dry_run,
             "productionProjectUrl": prod_url,
             "desiredModel": desired_model,
-            "fallbackModel": fallback_model,
+            "desiredAspectRatio": desired_aspect_ratio,
+            "fallbackModel": effective_fallback,
+            "ipSafeAliasesCount": len(ip_safe_aliases),
             "selectedScenes": [int(t["scene"]) for t in targets],
             "downloaded": [],
             "ipBlocked": [],
@@ -832,6 +1077,8 @@ def run_batch(
         results_path.parent.mkdir(parents=True, exist_ok=True)
         results_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         return summary
+
+    import hashlib
 
     sync_playwright = ensure_playwright_installed()
     downloaded: list[int] = []
@@ -855,6 +1102,8 @@ def run_batch(
             pace_sec=pace_sec,
             desired_model=current_model,
             desired_outputs=desired_outputs,
+            desired_thinking=desired_thinking,
+            desired_aspect_ratio=desired_aspect_ratio,
         )
         try:
             healthy, reason = driver.check_page_health()
@@ -901,7 +1150,14 @@ def run_batch(
                     continue
 
                 scene_done = False
-                for retry_idx in range(max_retries + 1):
+                cur_prompt = str(item.get("prompt") or "")
+                cur_prompt_hash = prompt_hash
+                ip_sanitized_once = False
+                applied_aliases: list[str] = []
+                retry_idx = 0
+                stepdown_budget = 2
+
+                while retry_idx <= max_retries:
                     attempt_num = next_attempt_number(project_dir, ep_id, snum)
                     try:
                         healthy, reason = driver.check_page_health()
@@ -922,8 +1178,8 @@ def run_batch(
                             break
 
                         before_srcs = get_grid_image_srcs(page)
-                        before_failed = len(_snapshot_failed_cards(page))
-                        ok_sub, sub_msg = driver.submit_prompt(str(item.get("prompt") or ""))
+                        before_failed_fps = {fp for fp, _ in _snapshot_failed_cards(page, max_y=driver._composer_top_y())}
+                        ok_sub, sub_msg = driver.submit_prompt(cur_prompt)
                         if not ok_sub:
                             shot = driver.save_diagnostic(f"scene_{snum:02d}_submit_err")
                             escalated.append({"scene": snum, "reason": sub_msg, "screenshot": shot})
@@ -934,7 +1190,7 @@ def run_batch(
                         outcome, detail = driver.wait_for_generation(
                             before_srcs,
                             timeout_s=timeout_s,
-                            before_failed_count=before_failed,
+                            before_failed_fps=before_failed_fps,
                         )
                     except Exception as exc:
                         if _is_target_closed_error(exc) and restarts_used < max_restarts:
@@ -955,6 +1211,8 @@ def run_batch(
                                 pace_sec=pace_sec,
                                 desired_model=current_model,
                                 desired_outputs=desired_outputs,
+                                desired_thinking="Low" if stepped_to_low else desired_thinking,
+                                desired_aspect_ratio=desired_aspect_ratio,
                             )
                             continue
                         raise
@@ -975,6 +1233,7 @@ def run_batch(
                             archived_rel = str(st.get("archived_path") or "")
                         ok_dl, dl_msg = driver.download_image(detail, dest, res)
                         if ok_dl:
+                            alias_note = f" [ip_sanitized: {', '.join(applied_aliases)}]" if applied_aliases else ""
                             append_attempt(
                                 project_dir,
                                 ep_id,
@@ -983,12 +1242,12 @@ def run_batch(
                                 action="generate",
                                 resolution=res,
                                 attachments=att_names,
-                                prompt_hash=prompt_hash,
+                                prompt_hash=cur_prompt_hash,
                                 outcome="downloaded",
-                                kept_as_best=(attempt_num == 1),
+                                kept_as_best=(not _has_prior_download(project_dir, ep_id, snum)),
                                 archived_path=archived_rel,
                                 trigger=trigger if retry_idx == 0 else "ip_retry",
-                                notes=f"flow_generate.py {dl_msg} (model={active_model})",
+                                notes=f"flow_generate.py {dl_msg} (model={active_model}){alias_note}",
                             )
                             downloaded.append(snum)
                             per_scene.append({"scene": snum, "status": "downloaded", "outputPath": str(dest), "attempt": attempt_num, "model": active_model})
@@ -1010,13 +1269,23 @@ def run_batch(
                         action="generate",
                         resolution=res,
                         attachments=att_names,
-                        prompt_hash=prompt_hash,
+                        prompt_hash=cur_prompt_hash,
                         outcome=logged_outcome,
                         defect_codes=[defect_code],
                         trigger=trigger if retry_idx == 0 else "ip_retry",
                         notes=f"{detail} (model={active_model})",
                     )
                     if outcome == "ip_blocked":
+                        if not ip_sanitized_once and ip_safe_aliases:
+                            sanitized_p, applied = _sanitize_prompt_for_ip(cur_prompt, ip_safe_aliases)
+                            if applied and sanitized_p != cur_prompt:
+                                ip_sanitized_once = True
+                                cur_prompt = sanitized_p
+                                cur_prompt_hash = hashlib.sha256(cur_prompt.encode("utf-8")).hexdigest()[:16]
+                                applied_aliases = applied
+                                retry_idx += 1
+                                time.sleep(pace_sec)
+                                continue
                         ip_blocked.append(snum)
                         shot = driver.save_diagnostic(f"scene_{snum:02d}_ip_block")
                         escalated.append({"scene": snum, "reason": f"IP_BLOCK: {detail}", "screenshot": shot})
@@ -1025,24 +1294,30 @@ def run_batch(
                         break
 
                     if outcome == "usage_limit":
-                        if fallback_model:
-                            if not stepped_to_low and current_model.lower() == "nano banana 3":
+                        if stepdown_budget > 0:
+                            stepdown_budget -= 1
+                            time.sleep(min(30.0, pace_sec * 6.0))
+                            if not stepped_to_low:
                                 stepped_to_low = True
-                                _, active_model = driver.ensure_flow_settings(
+                                ok_st, new_pill = driver.ensure_flow_settings(
                                     desired_model=current_model,
                                     desired_outputs=desired_outputs,
                                     desired_thinking="Low",
+                                    desired_aspect_ratio=desired_aspect_ratio,
                                 )
-                                time.sleep(pace_sec)
-                                continue
-                            if current_model.lower() != fallback_model.lower():
-                                current_model = fallback_model
-                                _, active_model = driver.ensure_flow_settings(
-                                    desired_model=current_model,
+                                if ok_st:
+                                    active_model = new_pill
+                                    continue
+                            if effective_fallback and current_model.lower() != effective_fallback.lower():
+                                ok_st, new_pill = driver.ensure_flow_settings(
+                                    desired_model=effective_fallback,
                                     desired_outputs=desired_outputs,
+                                    desired_aspect_ratio=desired_aspect_ratio,
                                 )
-                                time.sleep(pace_sec)
-                                continue
+                                if ok_st:
+                                    current_model = effective_fallback
+                                    active_model = new_pill
+                                    continue
                         usage_limited.append(snum)
                         shot = driver.save_diagnostic(f"scene_{snum:02d}_usage_limit")
                         escalated.append({"scene": snum, "reason": f"USAGE_LIMIT: {detail}", "screenshot": shot})
@@ -1050,6 +1325,7 @@ def run_batch(
                         scene_done = True
                         break
 
+                    retry_idx += 1
                     time.sleep(pace_sec)
 
                 if not scene_done:
@@ -1112,6 +1388,10 @@ def run_local_edit(
     flow_cfg = cfg_doc.get("flowSettings") or {}
     desired_model = str(model_override or flow_cfg.get("model") or "Nano Banana 3").strip()
     desired_outputs = f"x{int(flow_cfg.get('outputs') or 1)}"
+    desired_aspect_ratio = str(flow_cfg.get("aspectRatio") or "16:9").strip()
+    desired_thinking = str(flow_cfg.get("thinking") or "").strip() or None
+    effective_fallback = fallback_model or str(flow_cfg.get("fallbackModel") or "").strip() or None
+    ip_safe_aliases = dict(flow_cfg.get("ipSafeAliases") or {})
     lib_title = str((((cfg_doc.get("flowWorkspace") or {}).get("libraryProject") or {}).get("title")) or "00-LIB")
     prod_title = str((((cfg_doc.get("flowWorkspace") or {}).get("productionProject") or {}).get("title")) or "")
     prod_url = resolve_project_url(None, str(project_dir), "production")
@@ -1174,6 +1454,8 @@ def run_local_edit(
             pace_sec=pace_sec,
             desired_model=current_model,
             desired_outputs=desired_outputs,
+            desired_thinking=desired_thinking,
+            desired_aspect_ratio=desired_aspect_ratio,
         )
         try:
             healthy, reason = driver.check_page_health()
@@ -1219,7 +1501,14 @@ def run_local_edit(
             ]
             att_names = [staged_png.name, *ref_list]
 
-            for retry_idx in range(max_retries + 1):
+            cur_prompt = prompt_text
+            cur_prompt_hash = edit_prompt_hash
+            ip_sanitized_once = False
+            applied_aliases: list[str] = []
+            retry_idx = 0
+            stepdown_budget = 2
+
+            while retry_idx <= max_retries:
                 attempt_num = next_attempt_number(project_dir, ep_id, scene_num)
                 driver.clear_existing_attachments()
                 # Attach uploaded PNG first (searching current production project / All projects)
@@ -1228,7 +1517,8 @@ def run_local_edit(
                     library_project_hint=lib_title,
                 )
                 if not ok_att and prod_title:
-                    # Fallback: try switching explicitly to production project for uploaded PNG
+                    # Clear partial chips before fallback attach with production project scope
+                    driver.clear_existing_attachments()
                     ok_att, att_msg = driver.attach_references(att_manifest, library_project_hint=prod_title)
                 if not ok_att:
                     shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_attach_err")
@@ -1236,8 +1526,8 @@ def run_local_edit(
                     break
 
                 before_srcs = get_grid_image_srcs(page)
-                before_failed = len(_snapshot_failed_cards(page))
-                ok_sub, sub_msg = driver.submit_prompt(prompt_text)
+                before_failed_fps = {fp for fp, _ in _snapshot_failed_cards(page, max_y=driver._composer_top_y())}
+                ok_sub, sub_msg = driver.submit_prompt(cur_prompt)
                 if not ok_sub:
                     shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_submit_err")
                     escalated.append({"scene": scene_num, "reason": sub_msg, "screenshot": shot})
@@ -1246,7 +1536,7 @@ def run_local_edit(
                 outcome, detail = driver.wait_for_generation(
                     before_srcs,
                     timeout_s=timeout_s,
-                    before_failed_count=before_failed,
+                    before_failed_fps=before_failed_fps,
                 )
                 if outcome == "downloaded":
                     archived_rel = ""
@@ -1264,6 +1554,7 @@ def run_local_edit(
                         archived_rel = str(st.get("archived_path") or "")
                     ok_dl, dl_msg = driver.download_image(detail, dest, resolution)
                     if ok_dl:
+                        alias_note = f" [ip_sanitized: {', '.join(applied_aliases)}]" if applied_aliases else ""
                         append_attempt(
                             project_dir,
                             ep_id,
@@ -1272,12 +1563,12 @@ def run_local_edit(
                             action="flow_local_edit",
                             resolution=resolution,
                             attachments=att_names,
-                            prompt_hash=edit_prompt_hash,
+                            prompt_hash=cur_prompt_hash,
                             outcome="downloaded",
                             kept_as_best=True,
                             archived_path=archived_rel,
-                            trigger=trigger,
-                            notes=f"flow_generate.py --edit {dl_msg} (model={active_model})",
+                            trigger=trigger if retry_idx == 0 else "ip_retry",
+                            notes=f"flow_generate.py --edit {dl_msg} (model={active_model}){alias_note}",
                         )
                         downloaded.append(scene_num)
                         break
@@ -1296,30 +1587,46 @@ def run_local_edit(
                     action="flow_local_edit",
                     resolution=resolution,
                     attachments=att_names,
-                    prompt_hash=edit_prompt_hash,
+                    prompt_hash=cur_prompt_hash,
                     outcome=logged_outcome,
                     defect_codes=[defect_code],
-                    trigger=trigger,
+                    trigger=trigger if retry_idx == 0 else "ip_retry",
                     notes=f"{detail} (model={active_model})",
                 )
-                if outcome == "usage_limit" and fallback_model:
-                    if not stepped_to_low and current_model.lower() == "nano banana 3":
+                if outcome == "ip_blocked" and not ip_sanitized_once and ip_safe_aliases:
+                    sanitized_p, applied = _sanitize_prompt_for_ip(cur_prompt, ip_safe_aliases)
+                    if applied and sanitized_p != cur_prompt:
+                        ip_sanitized_once = True
+                        cur_prompt = sanitized_p
+                        cur_prompt_hash = hashlib.sha256(cur_prompt.encode("utf-8")).hexdigest()[:16]
+                        applied_aliases = applied
+                        retry_idx += 1
+                        time.sleep(pace_sec)
+                        continue
+                if outcome == "usage_limit" and stepdown_budget > 0:
+                    stepdown_budget -= 1
+                    time.sleep(min(30.0, pace_sec * 6.0))
+                    if not stepped_to_low:
                         stepped_to_low = True
-                        _, active_model = driver.ensure_flow_settings(
+                        ok_st, new_pill = driver.ensure_flow_settings(
                             desired_model=current_model,
                             desired_outputs=desired_outputs,
                             desired_thinking="Low",
+                            desired_aspect_ratio=desired_aspect_ratio,
                         )
-                        time.sleep(pace_sec)
-                        continue
-                    if current_model.lower() != fallback_model.lower():
-                        current_model = fallback_model
-                        _, active_model = driver.ensure_flow_settings(
-                            desired_model=current_model,
+                        if ok_st:
+                            active_model = new_pill
+                            continue
+                    if effective_fallback and current_model.lower() != effective_fallback.lower():
+                        ok_st, new_pill = driver.ensure_flow_settings(
+                            desired_model=effective_fallback,
                             desired_outputs=desired_outputs,
+                            desired_aspect_ratio=desired_aspect_ratio,
                         )
-                        time.sleep(pace_sec)
-                        continue
+                        if ok_st:
+                            current_model = effective_fallback
+                            active_model = new_pill
+                            continue
                 if outcome == "ip_blocked":
                     ip_blocked.append(scene_num)
                 shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_{outcome}")

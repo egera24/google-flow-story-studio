@@ -100,6 +100,8 @@ def launch_context(playwright: Any, profile_dir: Path, headless: bool, channel: 
             "--disable-blink-features=AutomationControlled",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
+            "--hide-crash-restore-bubble",
         ],
     }
 
@@ -113,7 +115,12 @@ def launch_context(playwright: Any, profile_dir: Path, headless: bool, channel: 
                 kwargs["channel"] = ch
             return playwright.chromium.launch_persistent_context(**kwargs)
         except Exception as exc:
-            if "Target page, context or browser has been closed" in str(exc):
+            err_s = str(exc)
+            if (
+                "Target page, context or browser has been closed" in err_s
+                or "ProcessSingleton" in err_s
+                or "profile is already in use" in err_s.lower()
+            ):
                 profile_locked = True
             last_err = exc
             continue
@@ -305,11 +312,15 @@ def wait_for_uploads(
         time.sleep(0.6)
 
     detected = max(len(seen_new_https), len(seen_new_any))
+    ok_http_hits = [
+        r for r in upload_responses
+        if isinstance(r, dict) and 200 <= int(r.get("status", 0) or 0) < 300
+    ]
     return {
         "before_images": len(before_srcs),
         "new_images_detected": detected,
-        "upload_http_hits": len(upload_responses),
-        "completed": detected >= expected_new or len(upload_responses) > 0,
+        "upload_http_hits": len(ok_http_hits),
+        "completed": detected >= expected_new or len(ok_http_hits) >= expected_new,
     }
 
 
