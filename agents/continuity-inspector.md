@@ -22,7 +22,8 @@ Call `read_file` (`MediaResolution: "high"`) on the paths in `sheets`:
 
 Explicitly check:
 - **Face & Eye Anatomy Audit:** Compare every visible named character's eyes, sclera/pupil style, brows, facial markings/scars, and head silhouette against `_anchors_cast.jpg`. Immediately **FAIL** eye-style collapse (white-sclera → solid black dots), split sclera, scars cutting across eyeballs, melted/double pupils, muddy VAE eye sockets, or mangled scars.
-- **Cross-Scene Perspective & Scale Consistency:** Immediately **FAIL** inverted perspective (character rendered larger further from camera than closer) or `>30%` scale jump at the same depth plane.
+- **Cross-Scene Perspective, Scale & Proportion Audit (10% Grid):** Use the 10% horizontal ruler grid on `_scale_check` to compare character heights across consecutive same-plate scenes. Immediately **FAIL** inverted perspective (character rendered larger further from camera than closer), `>25%` scale jump at the same depth plane, or bobblehead head-to-body inflation.
+- **Containment, Micro-Props & Single-Shadow Audit:** Immediately **FAIL** any limb/hand/prop piercing through a closed glass or container wall (`containment_ok`), any micro-prop floating or clipped improperly to the outside (`prop_contact_geometry_ok`), any duplicate upright doorway silhouette + floor shadow (`shadow_lighting_ok`), or any missing `expectedContainerCast` occupant.
 
 ## Pass 2 — Batched Scene Audit (ONLY `auditedScenes`!)
 Inspect ONLY the scenes listed in `auditedScenes` in parallel batches of **6–8** using `read_file` (`MediaResolution: "medium"`, escalating to `"high"` whenever any detail is ambiguous).

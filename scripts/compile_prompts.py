@@ -322,6 +322,8 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
                 details.append(ss)
             else:
                 details.append(f"on the {ss}")
+            if "inside" in ss.lower() and "strictly inside" not in str(subj.get("pose") or "").lower():
+                details.append("entire body and limbs strictly inside closed glass")
         if subj.get("pose"):
             details.append(_clean_sentence(subj["pose"]))
         if subj.get("expression"):
@@ -361,13 +363,21 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
             contact += " with soft grounded contact shadows"
         parts.append(f"{contact}.")
 
-    # Auto-preserve mandatory baked container/zone occupants declared on the plate
+    # Auto-preserve mandatory baked container/zone occupants + persistent container cast declared on the plate
     baked_occupants = [_clean_sentence(x) for x in (zone_info.get("bakedOccupants") or []) if _clean_sentence(x)]
     if baked_occupants:
         existing_low = " ".join(parts).lower()
         missing_occ = [occ for occ in baked_occupants if occ.lower() not in existing_low]
         if missing_occ:
             parts.append(f"Preserve {'; '.join(missing_occ)} in the background.")
+
+    exp_cast = sc.get("expectedContainerCast") if "expectedContainerCast" in sc else zone_info.get("expectedContainerCast")
+    if isinstance(exp_cast, list) and exp_cast:
+        subj_id_set = {str(s.get("id", "")).strip() for s in subjects if isinstance(s, dict)}
+        bg_cast = [str(cid).strip() for cid in exp_cast if str(cid).strip() and str(cid).strip() not in subj_id_set]
+        if bg_cast:
+            bg_names = [_clean_sentence((_find_anchor(cfg, "characters", c) or {}).get("promptAlias") or c) for c in bg_cast]
+            parts.append(f"Keep {', '.join(bg_names)} visibly inside their container in the background.")
 
     # Explicit Reference Role Map (concise, never re-lists plate furniture inventory)
     mood_key = str(vs.get("lightingMood") or zone_info.get("lightingMood") or sc.get("mood") or "").strip()

@@ -362,7 +362,7 @@ def _render_multi_roi_detail_strip(
     return out_path
 
 
-def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: int = 4, tile_w: int = 640, tile_h: int = 360) -> Path | None:
+def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: int = 4, tile_w: int = 640, tile_h: int = 360, grid_overlay: bool = False) -> Path | None:
     if not items:
         return None
     from PIL import Image, ImageDraw
@@ -384,6 +384,14 @@ def _render_labeled_sheet(items: list[tuple[str, Path]], out_path: Path, cols: i
                 sheet.paste(thumb, (x0, y0))
         except Exception:
             draw.rectangle([x0, y0, x0 + tile_w, y0 + tile_h], fill=(80, 20, 20))
+        if grid_overlay:
+            # Subtle 10% horizontal ruler lines so >25% cross-scene character height jumps stand out immediately
+            for pct in range(10, 100, 10):
+                gy = y0 + int(round(tile_h * (pct / 100.0)))
+                draw.line([(x0, gy), (x0 + tile_w, gy)], fill=(180, 220, 255), width=1)
+                if pct in (20, 40, 60, 80):
+                    draw.rectangle([x0 + tile_w - 30, gy - 7, x0 + tile_w - 2, gy + 6], fill=(0, 0, 0))
+                    draw.text((x0 + tile_w - 28, gy - 6), f"{pct}%", fill=(180, 220, 255))
         badge_w = min(tile_w, max(64, len(label) * 7 + 16))
         draw.rectangle([x0, y0, x0 + badge_w, y0 + 22], fill=(0, 0, 0))
         draw.text((x0 + 6, y0 + 5), label, fill=(255, 240, 120))
@@ -508,7 +516,7 @@ def build_expected_facts_schema(project_dir: Path, ep_id: str, cfg: dict, ep: di
             "severity": "hard_blocker",
         },
         "scale_ok": {
-            "question": "Are relative sizes between characters, props, and set architecture consistent with configured scaleRuler locks?",
+            "question": "Are relative sizes between characters, props, and set architecture consistent with scaleRuler locks, with natural head-to-body proportions (no bobblehead) and <=25% height variance across consecutive same-plate scenes?",
             "checkType": "bool",
             "expected": True,
             "allowedWhenCropped": [],
@@ -605,8 +613,14 @@ def build_expected_facts_schema(project_dir: Path, ep_id: str, cfg: dict, ep: di
                 if mid not in check_ids:
                     check_ids.append(mid)
 
-        exp_cast = sc.get("expectedContainerCast")
+        if "expectedContainerCast" in sc:
+            exp_cast = sc.get("expectedContainerCast")
+        else:
+            exp_cast = (zone_info or {}).get("expectedContainerCast")
         if isinstance(exp_cast, list) and exp_cast:
+            for c in exp_cast:
+                if str(c) in char_by_id and str(c) not in active_char_ids:
+                    active_char_ids.append(str(c))
             if "expected_container_cast" not in catalog:
                 catalog["expected_container_cast"] = {
                     "question": "Are all expected persistent container characters visibly present?",
@@ -617,6 +631,50 @@ def build_expected_facts_schema(project_dir: Path, ep_id: str, cfg: dict, ep: di
                 }
             check_ids.append("expected_container_cast")
             check_notes["expected_container_cast"] = f"expected={exp_cast}"
+
+        # Universal containment check whenever any subject is staged inside a closed container/jar
+        has_inside_subj = any(
+            isinstance(s, dict) and "inside" in str(s.get("screenSide") or "").lower()
+            for s in (vs.get("subjects") or [])
+        )
+        if has_inside_subj:
+            if "containment_ok" not in catalog:
+                catalog["containment_ok"] = {
+                    "question": "Are all characters inside closed containers/jars kept strictly inside the enclosure walls (zero limbs, hands, or props piercing glass)?",
+                    "checkType": "bool",
+                    "expected": True,
+                    "allowedWhenCropped": [],
+                    "severity": "hard_blocker",
+                }
+            if "containment_ok" not in check_ids:
+                check_ids.append("containment_ok")
+
+        # Prop contact geometry check when activeProps or micro-prop contact is described
+        action_and_contact = f"{vs.get('atomicAction') or ''} {vs.get('surfaceContact') or ''}".lower()
+        if (vs.get("activeProps") or []) or re.search(r"\b(pinch\w*|wedg\w*|snag\w*|paperclip|clasp|latch)\b", action_and_contact):
+            if "prop_contact_geometry_ok" not in catalog:
+                catalog["prop_contact_geometry_ok"] = {
+                    "question": "Do plot-critical props match exact expected scale and physical contact geometry (not floating, oversized, or clipped improperly to the outside)?",
+                    "checkType": "bool",
+                    "expected": True,
+                    "allowedWhenCropped": ["not_visible", "cropped_out"],
+                    "severity": "hard_blocker",
+                }
+            if "prop_contact_geometry_ok" not in check_ids:
+                check_ids.append("prop_contact_geometry_ok")
+
+        # Shadow & silhouette count check when cast shadows/silhouettes are part of the beat
+        if re.search(r"\b(shadow|silhouette)\b", action_and_contact):
+            if "shadow_lighting_ok" not in catalog:
+                catalog["shadow_lighting_ok"] = {
+                    "question": "Is there a single coherent cast shadow matching the light direction (no duplicate upright doorway silhouette + floor shadow)?",
+                    "checkType": "bool",
+                    "expected": True,
+                    "allowedWhenCropped": [],
+                    "severity": "hard_blocker",
+                }
+            if "shadow_lighting_ok" not in check_ids:
+                check_ids.append("shadow_lighting_ok")
 
         floorplan = set_cfg.get("floorplan") if isinstance(set_cfg.get("floorplan"), dict) else None
         if floorplan:
@@ -923,14 +981,14 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         if scale_items:
             scale_page_size = 12
             if len(scale_items) <= scale_page_size:
-                _render_labeled_sheet(scale_items, qa_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360)
+                _render_labeled_sheet(scale_items, qa_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360, grid_overlay=True)
             else:
                 # Keep _scale_check_{ep_id}.jpg as page 1 for backwards compatibility + paginate overflow
                 for sp_idx in range(0, len(scale_items), scale_page_size):
                     chunk = scale_items[sp_idx : sp_idx + scale_page_size]
                     sp_num = (sp_idx // scale_page_size) + 1
                     out_name = f"_scale_check_{ep_id}.jpg" if sp_num == 1 else f"_scale_check_{ep_id}_p{sp_num}.jpg"
-                    _render_labeled_sheet(chunk, qa_dir / out_name, cols=3, tile_w=640, tile_h=360)
+                    _render_labeled_sheet(chunk, qa_dir / out_name, cols=3, tile_w=640, tile_h=360, grid_overlay=True)
 
     # Auto-emit dynamic story-agnostic expected facts schema (v2)
     schema_doc = build_expected_facts_schema(project_dir, ep_id, cfg, ep)

@@ -710,6 +710,16 @@ def lint_episode(
                                 "references an off-screen human hand; prefer a same-depth in-frame fixture ratio"
                             )
 
+            # Warn when a plot-critical micro-prop is mentioned in atomicAction without an activeProps entry
+            act_low = str(vs.get("atomicAction") or "").lower()
+            act_prop_ids = {str(p.get("id", "")).strip().lower() for p in (vs.get("activeProps") or []) if isinstance(p, dict)}
+            m_prop = re.search(r"\b(paperclip|safety pin|needle|key|locket|coin|ring)\b", act_low)
+            if m_prop and not any(m_prop.group(1).replace(" ", "_") in pid or m_prop.group(1) in pid for pid in act_prop_ids):
+                warnings.append(
+                    f"Scene {num:02d} [PROP-UNTRACKED]: micro-prop '{m_prop.group(1)}' appears in atomicAction "
+                    "without an activeProps entry (add activeProps + explicit contact/scale description)"
+                )
+
         # 4. Attachment Manifest & Baked Prop Hygiene
         manifest = sc.get("attachmentManifest")
         baked_props = {str(p) for p in (zone_info.get("bakedProps") or [])} if zone_info else set()
