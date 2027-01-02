@@ -322,8 +322,8 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
                 details.append(ss)
             else:
                 details.append(f"on the {ss}")
-            if "inside" in ss.lower() and "strictly inside" not in str(subj.get("pose") or "").lower():
-                details.append("entire body and limbs strictly inside closed glass")
+            if "inside" in ss.lower() and "strictly inside" not in str(subj.get("pose") or "").lower() and "pointing" in str(subj.get("pose") or "").lower():
+                details.append("limbs strictly inside glass")
         if subj.get("pose"):
             details.append(_clean_sentence(subj["pose"]))
         if subj.get("expression"):
