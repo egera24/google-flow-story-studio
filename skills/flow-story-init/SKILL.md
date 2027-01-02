@@ -37,6 +37,7 @@ python "<plugin_dir>/scripts/telemetry_report.py" link-session "<project_dir>" -
      - Unified **`cameraZones.<zoneId>`** objects: `{ flowName, localImage, lightingMood, defaultShotScale, bakedProps[], inspectionRois[], visibleWalls[], occludedWalls[] }`. Every `cameraZone` used by any scene MUST have a real plate image on disk (`[ZONE-NO-PLATE]` fails closed).
      - Declarative **`invariants[]`**: `[{ id, appliesToZones[], question, checkType, expected, allowedWhenCropped[], severity }]` so Gate 1 QC is 100% story-agnostic.
      - Optional `floorplan` (`orientedProps`, `cameraPoses`) for 3D spatial geometry validation.
+   - **`video.titleDesign` & `video.packaging`**: Choose the matching bundled OFL typography preset (`gothic_whimsy`, `prestige_drama`, `noir_mystery`, `scifi_clean`, `cozy_storybook`, `pulp_adventure`) for the story's genre/tone; leave `coldOpen.enabled: false`, `intro.defaultStyle: "title_over_scene1"`, `intro.pilotStyle: "micro_sting"`, and `outro.endScreenLayout: "right_card"` with empty `headlineText`/`ctaText` (palette derives automatically from `colorPalettes`).
 3. **Gate 0 Story Bible Audit:** Invoke `story-critic` (cross-model critic) in Mode A before locking anchors.
 
 ## Step 4 — Lock Isolated Anchors & `2K` Empty Master Set Plates in `00-LIB` (BEFORE Episode 1!)

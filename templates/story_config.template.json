@@ -264,8 +264,34 @@
     "height": 1080,
     "fps": 30,
     "upscaleWidthBeforeZoompan": 3840,
-    "titleColor": "#5be0c7",
-    "accentColor": "#f4b24c",
-    "endCardPrompt": "SUBSCRIBE FOR THE NEXT EPISODE"
+    "titleDesign": {
+      "preset": "prestige_drama",
+      "grain": 0.03,
+      "ruleStyle": "hairline"
+    },
+    "packaging": {
+      "coldOpen": {
+        "enabled": false,
+        "mode": "none"
+      },
+      "intro": {
+        "defaultStyle": "title_over_scene1",
+        "pilotStyle": "micro_sting",
+        "microStingSec": 1.8,
+        "overlayDurationSec": 3.0,
+        "overlayPosition": "bottom_left"
+      },
+      "outro": {
+        "defaultStyle": "linger_endscreen",
+        "landingSec": 1.5,
+        "endScreenSec": 8.0,
+        "finaleEndScreenSec": 10.5,
+        "backgroundMotion": "slow_drift",
+        "endScreenLayout": "right_card",
+        "showNextEpisode": true,
+        "headlineText": "",
+        "ctaText": ""
+      }
+    }
   }
 }

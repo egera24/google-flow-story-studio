@@ -41,6 +41,17 @@ import wave
 from pathlib import Path
 
 from gate_ledger import STAGE_REQUIREMENTS, verify_gates
+from title_renderer import (
+    AnimatedLayer,
+    TITLE_PRESETS,
+    ResolvedTitleStyle,
+    build_end_card_layers,
+    build_micro_sting_layers,
+    build_title_overlay_layers,
+    composite_animated_layers,
+    prepare_atmospheric_plate_rgb,
+    resolve_title_style,
+)
 
 SAMPLE_RATE = 48000
 
@@ -598,7 +609,7 @@ def _get_gl_pipeline(width: int, height: int):
 
 
 def _render_image_clip_gpu(
-    img_path: Path,
+    img_path: Path | None,
     out_mp4: Path,
     frames: int,
     camera: str,
@@ -608,13 +619,17 @@ def _render_image_clip_gpu(
     enc_args: list[str],
     fade_in: float = 0.0,
     fade_out: float = 0.0,
+    raw_rgb_override: bytes | None = None,
+    overlays: list[AnimatedLayer] | None = None,
+    overlay_start_s: float = 0.0,
+    overlay_dur_s: float = 0.0,
 ) -> None:
     """
     All-in-one GPU shader pass (OpenGL 3.3 via moderngl):
     Exact float32 Catmull-Rom bicubic zoom/pan + vignette + fade-in/out on GPU,
-    piped straight into FFmpeg (h264_amf / h264_nvenc / libx264).
+    with optional staggered RGBA title/end-card compositing, piped straight into FFmpeg.
     """
-    raw_rgb = _decode_image_rgb(img_path, width, height)
+    raw_rgb = raw_rgb_override if raw_rgb_override is not None else _decode_image_rgb(img_path, width, height)
     st = _get_gl_pipeline(width, height)
     ctx, prog, vao, fbo, buf = st["ctx"], st["prog"], st["vao"], st["fbo"], st["buf"]
 
@@ -652,7 +667,12 @@ def _render_image_clip_gpu(
             prog["u_fade"].value = float(fade)
             vao.render(_mgl.TRIANGLE_STRIP)
             fbo.read_into(buf, components=3)
-            proc.stdin.write(buf)
+            if overlays and overlay_dur_s > 0.0 and overlay_start_s <= t_sec <= overlay_start_s + overlay_dur_s:
+                frame_arr = _np.frombuffer(buf, dtype=_np.uint8).reshape((height, width, 3))
+                comp = composite_animated_layers(frame_arr, overlays, t_sec, overlay_start_s, overlay_dur_s)
+                proc.stdin.write(comp.tobytes())
+            else:
+                proc.stdin.write(buf)
     finally:
         src_tex.release()
         proc.stdin.close()
@@ -673,6 +693,8 @@ def _camera_params(camera: str, t: float) -> tuple[float, float, float]:
         return 1.0 + 0.055 * e, 0.0, 0.0
     if camera == "zoom-out":
         return 1.055 - 0.055 * e, 0.0, 0.0
+    if camera == "slow-drift":
+        return 1.0 + 0.022 * e, 0.0, 0.0
     if camera == "pan-right":
         z = 1.05
         max_pan = 1.0 - 1.0 / z
@@ -719,7 +741,7 @@ def _post_filters(frames: int, fps: int, fade_in: float, fade_out: float) -> str
 
 
 def _render_image_clip_subpixel(
-    img_path: Path,
+    img_path: Path | None,
     out_mp4: Path,
     frames: int,
     camera: str,
@@ -729,6 +751,10 @@ def _render_image_clip_subpixel(
     enc_args: list[str],
     fade_in: float = 0.0,
     fade_out: float = 0.0,
+    raw_rgb_override: bytes | None = None,
+    overlays: list[AnimatedLayer] | None = None,
+    overlay_start_s: float = 0.0,
+    overlay_dur_s: float = 0.0,
 ) -> None:
     """
     Renders a single scene clip with exact float32 sub-pixel bicubic sampling (PyTorch)
@@ -737,8 +763,8 @@ def _render_image_clip_subpixel(
     """
     vf = _post_filters(frames, fps, fade_in, fade_out)
 
-    # Truly rock-steady static hold: bypass resampling entirely
-    if camera == "static" or frames <= 1:
+    # Truly rock-steady static hold (only bypass resampling when no animated overlays or override buffer)
+    if (camera == "static" or frames <= 1) and not overlays and raw_rgb_override is None and img_path is not None:
         static_vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={width}:{height},{vf}"
@@ -752,7 +778,7 @@ def _render_image_clip_subpixel(
         )
         return
 
-    raw_rgb = _decode_image_rgb(img_path, width, height)
+    raw_rgb = raw_rgb_override if raw_rgb_override is not None else _decode_image_rgb(img_path, width, height)
     arr = _np.frombuffer(raw_rgb, dtype=_np.uint8).reshape((height, width, 3))
 
     cmd = [
@@ -769,7 +795,14 @@ def _render_image_clip_subpixel(
     fmax = max(1, frames - 1)
 
     try:
-        if _torch is not None and _F is not None:
+        if camera == "static":
+            for i in range(frames):
+                t_sec = i / fps
+                out_f = arr
+                if overlays and overlay_dur_s > 0.0 and overlay_start_s <= t_sec <= overlay_start_s + overlay_dur_s:
+                    out_f = composite_animated_layers(arr, overlays, t_sec, overlay_start_s, overlay_dur_s)
+                proc.stdin.write(out_f.tobytes())
+        elif _torch is not None and _F is not None:
             # Exact float32 bicubic sub-pixel sampling (align_corners=False -> pixel-center exact)
             src = _torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0).to(_torch.float32)
             xs_base = _torch.linspace(-1.0 + 1.0 / width, 1.0 - 1.0 / width, width, dtype=_torch.float32)
@@ -785,6 +818,9 @@ def _render_image_clip_subpixel(
                     grid[0, :, :, 1] = gy.unsqueeze(1)
                     out = _F.grid_sample(src, grid, mode="bicubic", padding_mode="border", align_corners=False)
                     frame_u8 = out[0].clamp_(0.0, 255.0).round_().to(_torch.uint8).permute(1, 2, 0).contiguous().numpy()
+                    t_sec = i / fps
+                    if overlays and overlay_dur_s > 0.0 and overlay_start_s <= t_sec <= overlay_start_s + overlay_dur_s:
+                        frame_u8 = composite_animated_layers(frame_u8, overlays, t_sec, overlay_start_s, overlay_dur_s)
                     proc.stdin.write(frame_u8.tobytes())
         else:
             # Pure-NumPy float32 bilinear sub-pixel fallback (still 0.000 px jitter)
@@ -804,6 +840,9 @@ def _render_image_clip_subpixel(
                 top = src_f[y0[:, None], x0[None, :]] * (1.0 - wx) + src_f[y0[:, None], x1[None, :]] * wx
                 bot = src_f[y1[:, None], x0[None, :]] * (1.0 - wx) + src_f[y1[:, None], x1[None, :]] * wx
                 out = _np.clip(_np.rint(top * (1.0 - wy) + bot * wy), 0, 255).astype(_np.uint8)
+                t_sec = i / fps
+                if overlays and overlay_dur_s > 0.0 and overlay_start_s <= t_sec <= overlay_start_s + overlay_dur_s:
+                    out = composite_animated_layers(out, overlays, t_sec, overlay_start_s, overlay_dur_s)
                 proc.stdin.write(out.tobytes())
     finally:
         proc.stdin.close()
@@ -853,7 +892,7 @@ def font_opt(font_path: str | None) -> str:
 
 
 def render_image_clip(
-    img_path: Path,
+    img_path: Path | None,
     out_mp4: Path,
     dur_s: float,
     camera: str,
@@ -865,16 +904,24 @@ def render_image_clip(
     fade_in: float = 0.0,
     fade_out: float = 0.0,
     use_gpu_shader: bool = True,
+    raw_rgb_override: bytes | None = None,
+    overlays: list[AnimatedLayer] | None = None,
+    overlay_start_s: float = 0.0,
+    overlay_dur_s: float = 0.0,
 ) -> None:
     frames = max(1, int(round(dur_s * fps)))
     if use_gpu_shader and _mgl is not None and _np is not None:
         _render_image_clip_gpu(
-            img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out
+            img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out,
+            raw_rgb_override=raw_rgb_override, overlays=overlays,
+            overlay_start_s=overlay_start_s, overlay_dur_s=overlay_dur_s,
         )
         return
     if _np is not None:
         _render_image_clip_subpixel(
-            img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out
+            img_path, out_mp4, frames, camera, width, height, fps, enc_args, fade_in, fade_out,
+            raw_rgb_override=raw_rgb_override, overlays=overlays,
+            overlay_start_s=overlay_start_s, overlay_dur_s=overlay_dur_s,
         )
         return
     vf = build_camera_filter(camera, frames, width, height, fps, upscale_w, fade_in, fade_out)
@@ -887,84 +934,189 @@ def render_image_clip(
     )
 
 
-def render_title_card(
+def render_micro_sting_clip(
+    bg_image: Path | None,
     out_mp4: Path,
     series_title: str,
+    season_num: int,
     ep_number: int,
     ep_title: str,
+    style: ResolvedTitleStyle,
     width: int,
     height: int,
     fps: int,
-    title_color: str,
-    font_title: str | None,
-    font_sub: str | None,
+    upscale_w: int,
     enc_args: list[str],
-    dur_s: float = 2.2,
+    dur_s: float = 1.8,
+    is_pilot: bool = False,
+    use_gpu_shader: bool = True,
 ) -> None:
-    frames = int(round(dur_s * fps))
-    t1 = escape_drawtext(series_title.upper())
-    t2 = escape_drawtext(f"EPISODE {ep_number:02d}  —  {ep_title.upper()}")
-    vf = (
-        f"drawtext={font_opt(font_title)}text='{t1}':"
-        f"fontcolor={title_color}:fontsize=118:borderw=4:bordercolor=black:"
-        f"x=(w-text_w)/2:y=(h-text_h)/2-48,"
-        f"drawtext={font_opt(font_sub)}text='{t2}':"
-        f"fontcolor=#fff3e2:fontsize=40:borderw=2:bordercolor=black:"
-        f"x=(w-text_w)/2:y=(h-text_h)/2+68,"
-        f"fade=t=in:st=0:d=0.25,fade=t=out:st={dur_s - 0.35:.2f}:d=0.35,format=yuv420p"
+    """Renders an atmospheric micro-sting title card (0 credits, 2x supersampled OFL typography)."""
+    plate_rgb = prepare_atmospheric_plate_rgb(
+        bg_image, width, height, style, blur_sigma=6.0, brightness=0.38, saturation=0.72, seed=100 + ep_number
     )
-    run_cmd(
-        [
-            "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=#090812:s={width}x{height}:r={fps}:d={dur_s}",
-            "-vf", vf, "-frames:v", str(frames),
-            *enc_args, "-an", str(out_mp4),
-        ]
+    layers = build_micro_sting_layers(
+        series_title, season_num, ep_number, ep_title, style,
+        width=width, height=height, is_pilot=is_pilot,
+    )
+    render_image_clip(
+        None, out_mp4, dur_s, "slow-drift", width, height, fps, upscale_w, enc_args,
+        fade_in=0.22, fade_out=0.32, use_gpu_shader=use_gpu_shader,
+        raw_rgb_override=plate_rgb.tobytes(),
+        overlays=layers, overlay_start_s=0.0, overlay_dur_s=dur_s,
     )
 
 
-def render_end_card(
-    bg_image: Path,
+def render_smash_black_clip(
     out_mp4: Path,
-    next_ep_label: str,
-    end_prompt: str,
+    style: ResolvedTitleStyle,
     width: int,
     height: int,
     fps: int,
-    title_color: str,
-    accent_color: str,
-    font_title: str | None,
-    font_sub: str | None,
-    font_body: str | None,
     enc_args: list[str],
-    dur_s: float = 7.5,
+    dur_s: float = 1.4,
 ) -> None:
-    frames = int(round(dur_s * fps))
-    t1 = escape_drawtext("TO BE CONTINUED...")
-    t2 = escape_drawtext(next_ep_label)
-    t3 = escape_drawtext(end_prompt)
-    vf = (
-        f"fps={fps},"
-        f"scale={width}:{height}:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv,"
-        f"crop={width}:{height},"
-        f"boxblur=18:2,eq=brightness=-0.28:saturation=0.75,vignette=PI/3.5,"
-        f"drawtext={font_opt(font_title)}text='{t1}':"
-        f"fontcolor={accent_color}:fontsize=88:borderw=4:bordercolor=black:"
-        f"x=(w-text_w)/2:y=150,"
-        f"drawtext={font_opt(font_sub)}text='{t2}':"
-        f"fontcolor=#fff3e2:fontsize=42:borderw=2:bordercolor=black:"
-        f"x=(w-text_w)/2:y=268,"
-        f"drawtext={font_opt(font_body)}text='{t3}':"
-        f"fontcolor={title_color}:fontsize=26:borderw=2:bordercolor=black:"
-        f"x=(w-text_w)/2:y=340,"
-        f"fade=t=in:st=0:d=0.6,fade=t=out:st={dur_s - 0.8:.2f}:d=0.8,format=yuv420p"
-    )
+    """Beat 1 cliffhanger landing: crisp smash-cut to deep story-tinted black."""
+    frames = max(1, int(round(dur_s * fps)))
+    bg_hex = f"#{style.bg_rgb[0] // 2:02x}{style.bg_rgb[1] // 2:02x}{style.bg_rgb[2] // 2:02x}"
     run_cmd(
         [
-            "ffmpeg", "-y", "-loop", "1", "-i", str(bg_image),
-            "-vf", vf, "-frames:v", str(frames),
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", f"color=c={bg_hex}:s={width}x{height}:r={fps}:d={dur_s:.3f}",
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-frames:v", str(frames),
             *enc_args, "-an", str(out_mp4),
         ]
     )
+
+
+def render_end_screen_clip(
+    bg_image: Path | None,
+    out_mp4: Path,
+    series_title: str,
+    season_num: int,
+    next_ep_number: int | None,
+    next_ep_title: str | None,
+    style: ResolvedTitleStyle,
+    width: int,
+    height: int,
+    fps: int,
+    upscale_w: int,
+    enc_args: list[str],
+    dur_s: float = 8.0,
+    layout: str = "right_card",
+    episode_type: str = "standard",
+    background_motion: str = "slow_drift",
+    headline_text: str = "",
+    cta_text: str = "",
+    show_next_episode: bool = True,
+    use_gpu_shader: bool = True,
+) -> None:
+    """Beat 2 living YouTube End Screen canvas with safe-zone framing & zero template slop."""
+    use_plate = bg_image if background_motion == "slow_drift" else None
+    plate_rgb = prepare_atmospheric_plate_rgb(
+        use_plate, width, height, style, blur_sigma=4.8, brightness=0.72, saturation=0.80, seed=200 + (next_ep_number or 0)
+    )
+    layers = build_end_card_layers(
+        series_title=series_title,
+        season_num=season_num,
+        next_ep_number=next_ep_number,
+        next_ep_title=next_ep_title,
+        style=style,
+        width=width,
+        height=height,
+        layout=layout,
+        episode_type=episode_type,
+        headline_text=headline_text,
+        cta_text=cta_text,
+        show_next_episode=show_next_episode,
+    )
+    cam = "slow-drift" if background_motion == "slow_drift" else "static"
+    render_image_clip(
+        None, out_mp4, dur_s, cam, width, height, fps, upscale_w, enc_args,
+        fade_in=0.45, fade_out=0.65, use_gpu_shader=use_gpu_shader,
+        raw_rgb_override=plate_rgb.tobytes(),
+        overlays=layers, overlay_start_s=0.0, overlay_dur_s=dur_s,
+    )
+
+
+def resolve_packaging(
+    cfg: dict,
+    ep_data: dict,
+    ep_num: int,
+    has_next_ep: bool,
+    intro_override: str | None = None,
+    outro_override: str | None = None,
+    cold_open_override: bool | None = None,
+) -> dict:
+    """Resolves generalized story-dependent intro & outro packaging rules."""
+    vcfg = cfg.get("video", {}) if isinstance(cfg, dict) else {}
+    sp = vcfg.get("packaging", {}) if isinstance(vcfg.get("packaging"), dict) else {}
+    ep_p = ep_data.get("packaging", {}) if isinstance(ep_data.get("packaging"), dict) else {}
+
+    ep_type = str(ep_data.get("episodeType") or "").strip().lower()
+    if ep_type not in {"pilot", "standard", "cliffhanger", "season_finale", "standalone"}:
+        if ep_num == 1:
+            ep_type = "pilot"
+        elif not has_next_ep:
+            ep_type = "season_finale"
+        else:
+            ep_type = "standard"
+
+    co_cfg = {**(sp.get("coldOpen") or {}), **(ep_p.get("coldOpen") or {})}
+    cold_open_enabled = bool(co_cfg.get("enabled", False))
+    if cold_open_override is not None:
+        cold_open_enabled = cold_open_override
+
+    intro_cfg = {**(sp.get("intro") or {}), **(ep_p.get("intro") or {})}
+    if intro_override:
+        intro_style = intro_override
+    elif intro_cfg.get("style"):
+        intro_style = str(intro_cfg["style"])
+    elif ep_type in {"pilot", "standalone"}:
+        intro_style = str(intro_cfg.get("pilotStyle", "micro_sting"))
+    else:
+        intro_style = str(intro_cfg.get("defaultStyle", "title_over_scene1"))
+
+    if cold_open_enabled and intro_style == "title_over_scene1":
+        intro_style = "micro_sting"
+
+    outro_cfg = {**(sp.get("outro") or {}), **(ep_p.get("outro") or {})}
+    if outro_override:
+        outro_style = outro_override
+    elif outro_cfg.get("style"):
+        outro_style = str(outro_cfg["style"])
+    elif ep_type == "cliffhanger":
+        outro_style = "smash_black_endscreen"
+    elif ep_type == "season_finale":
+        outro_style = "finale_credits"
+    else:
+        outro_style = str(outro_cfg.get("defaultStyle", "linger_endscreen"))
+
+    default_end_sec = 7.5 if ep_type == "cliffhanger" else (
+        float(outro_cfg.get("finaleEndScreenSec", 10.5)) if ep_type == "season_finale"
+        else float(outro_cfg.get("endScreenSec", 8.0))
+    )
+    default_bg_motion = "dark_plate" if outro_style in {"smash_black_endscreen", "finale_credits"} else str(
+        outro_cfg.get("backgroundMotion", "slow_drift")
+    )
+
+    return {
+        "episodeType": ep_type,
+        "coldOpenEnabled": cold_open_enabled,
+        "introStyle": intro_style,
+        "microStingSec": float(intro_cfg.get("microStingSec", 1.8)),
+        "overlayDurationSec": float(intro_cfg.get("overlayDurationSec", 3.0)),
+        "overlayPosition": str(intro_cfg.get("overlayPosition", "bottom_left")),
+        "outroStyle": outro_style,
+        "landingSec": float(outro_cfg.get("landingSec", 1.4 if ep_type == "cliffhanger" else 1.5)),
+        "endScreenSec": float(outro_cfg.get("endScreenSec", default_end_sec)) if ep_p.get("outro", {}).get("endScreenSec") else default_end_sec,
+        "backgroundMotion": str(ep_p.get("outro", {}).get("backgroundMotion") or default_bg_motion),
+        "endScreenLayout": str(outro_cfg.get("endScreenLayout", "right_card")),
+        "showNextEpisode": bool(outro_cfg.get("showNextEpisode", True)),
+        "headlineText": str(outro_cfg.get("headlineText", "")),
+        "ctaText": str(outro_cfg.get("ctaText", "")),
+    }
 
 
 def select_cold_open_scenes(scenes: list[dict], ep_data: dict) -> tuple[list[dict], dict]:
@@ -990,11 +1142,14 @@ def select_cold_open_scenes(scenes: list[dict], ep_data: dict) -> tuple[list[dic
 def export_episode(
     project_dir: Path,
     ep_id: str,
-    enable_cold_open: bool = True,
+    enable_cold_open: bool | None = None,
     audio_mode: str | None = None,
     encoder_pref: str = "auto",
     workers: int = 4,
     skip_gates: bool = False,
+    intro_style_override: str | None = None,
+    outro_style_override: str | None = None,
+    title_preset_override: str | None = None,
 ) -> None:
     cfg_path = project_dir / "story_config.json"
     ep_json = project_dir / "episodes" / ep_id / "episode.json"
@@ -1024,9 +1179,6 @@ def export_episode(
     height = int(vcfg.get("height", 1080))
     fps = int(vcfg.get("fps", 30))
     upscale_w = int(vcfg.get("upscaleWidthBeforeZoompan", 3840))
-    title_color = vcfg.get("titleColor", "#5be0c7")
-    accent_color = vcfg.get("accentColor", "#f4b24c")
-    end_prompt = vcfg.get("endCardPrompt", "SUBSCRIBE FOR THE NEXT EPISODE")
     enc_label, inter_enc, final_enc = detect_video_encoder(encoder_pref)
     workers = max(1, min(workers, os.cpu_count() or 4))
 
@@ -1039,23 +1191,36 @@ def export_episode(
     ep_title = ep_data["title"]
     scenes = ep_data["scenes"]
 
-    next_ep_label = "SEASON FINALE — THANK YOU FOR WATCHING"
+    next_ep_num: int | None = None
+    next_ep_title: str | None = None
     for ep_m in manifest.get("episodes", []):
         if int(ep_m["number"]) == ep_num + 1:
-            next_ep_label = f"NEXT: EP {ep_num + 1:02d} — {ep_m['title'].upper()}"
+            next_ep_num = ep_num + 1
+            next_ep_title = str(ep_m["title"])
             break
+
+    title_style = resolve_title_style(cfg, preset_override=title_preset_override)
+    pkg = resolve_packaging(
+        cfg, ep_data, ep_num, has_next_ep=(next_ep_num is not None),
+        intro_override=intro_style_override,
+        outro_override=outro_style_override,
+        cold_open_override=enable_cold_open,
+    )
 
     base_name = f"{sanitize_filename(series_title)}_S{season_num:02d}E{ep_num:02d}_{sanitize_filename(ep_title)}"
     out_mp4 = exports_dir / f"{base_name}.mp4"
     out_srt = exports_dir / f"{base_name}.srt"
-    font_title, font_sub, font_body = resolve_fonts()
 
-    # Probe OpenGL once upfront BEFORE Cold Open so headless/VM hosts fall back cleanly
+    # Probe OpenGL once upfront BEFORE Intro so headless/VM hosts fall back cleanly
     gl_renderer = _probe_gl_renderer()
     use_gpu_shader = gl_renderer is not None
 
     print(f"=== Exporting {series_title} S{season_num:02d}E{ep_num:02d}: {ep_title} ===")
-    print(f"Scenes: {len(scenes)} | Cold Open: {'ON' if enable_cold_open else 'OFF'} | Audio: {audio_mode} | Encoder: {enc_label} | Workers: {workers} | Supersample: {upscale_w}px")
+    print(
+        f"Scenes: {len(scenes)} | Type: {pkg['episodeType']} | Intro: {pkg['introStyle']} "
+        f"| Outro: {pkg['outroStyle']} ({pkg['endScreenLayout']}) | Preset: {title_style.preset} "
+        f"| Audio: {audio_mode} | Encoder: {enc_label}"
+    )
 
     with tempfile.TemporaryDirectory(prefix=f"flowstory_{ep_id}_") as tmp_str:
         tmp = Path(tmp_str)
@@ -1066,19 +1231,19 @@ def export_episode(
         srt_cues: list[tuple[float, float, str]] = []
         cursor = 0.0
 
-        if enable_cold_open:
+        # Step 1: Intro (Cold Open is OFF by default; title treatment is decoupled)
+        if pkg["coldOpenEnabled"]:
             tease_shots, hook_voice_sc = select_cold_open_scenes(scenes, ep_data)
             hook_audio = project_dir / hook_voice_sc["audio"]
             hook_dur = probe_duration(hook_audio)
             tease_total = hook_dur + 0.55
             shot_dur = tease_total / len(tease_shots)
 
-            print(f"[1/5] Rendering Cold-Open Tease ({tease_total:.2f}s) + Title Card...")
+            print(f"[1/5] Rendering Opt-In Cold Open ({tease_total:.2f}s)...")
             voice_tracks.append((0.20, hook_audio))
             speech_spans.append((0.20, 0.20 + hook_dur))
             srt_cues.append((0.20, 0.20 + hook_dur, hook_voice_sc.get("text") or hook_voice_sc.get("speechText", "")))
             mood_spans.append((0.0, tease_total, "cold"))
-
             try:
                 for idx, sh in enumerate(tease_shots):
                     cpath = tmp / f"clip_cold_{idx:02d}.mp4"
@@ -1093,20 +1258,39 @@ def export_episode(
                 _release_gl_pipeline()
             cursor += tease_total
 
-            title_dur = 2.2
-            title_clip = tmp / "clip_title.mp4"
-            render_title_card(
-                title_clip, series_title, ep_num, ep_title, width, height, fps,
-                title_color, font_title, font_sub, inter_enc, dur_s=title_dur,
+        if pkg["introStyle"] == "micro_sting":
+            sting_dur = pkg["microStingSec"]
+            print(f"[1/5] Rendering Atmospheric Micro-Sting ({sting_dur:.2f}s, preset={title_style.preset})...")
+            sting_clip = tmp / "clip_title.mp4"
+            try:
+                render_micro_sting_clip(
+                    project_dir / scenes[0]["image"] if scenes else None,
+                    sting_clip, series_title, season_num, ep_num, ep_title, title_style,
+                    width, height, fps, upscale_w, inter_enc,
+                    dur_s=sting_dur, is_pilot=(pkg["episodeType"] == "pilot"),
+                    use_gpu_shader=use_gpu_shader,
+                )
+            finally:
+                _release_gl_pipeline()
+            clip_paths.append(sting_clip)
+            mood_spans.append((cursor, cursor + sting_dur, scenes[0].get("mood", "cold") if scenes else "cold"))
+            cursor += sting_dur
+        else:
+            print(f"[1/5] Intro style: {pkg['introStyle']} (0.0s pre-roll; Scene 1 starts immediately).")
+
+        scene1_overlays: list[AnimatedLayer] | None = None
+        if pkg["introStyle"] == "title_over_scene1":
+            scene1_overlays = build_title_overlay_layers(
+                series_title, ep_num, ep_title, title_style,
+                width=width, height=height,
+                position=pkg["overlayPosition"],
+                is_pilot=(pkg["episodeType"] == "pilot"),
             )
-            clip_paths.append(title_clip)
-            mood_spans.append((cursor, cursor + title_dur, "cold"))
-            cursor += title_dur
 
         eff_workers = min(workers, 2) if use_gpu_shader else workers
         motion_label = f"OpenGL 3.3 GPU ({gl_renderer})" if use_gpu_shader else ("PyTorch CPU bicubic" if _torch is not None else "NumPy CPU bilinear")
         print(f"[2/5] Rendering {len(scenes)} zero-jitter {height}p scenes ({motion_label}, {eff_workers} worker(s))...")
-        scene_jobs: list[tuple[int, Path, Path, float, str, float, float, str]] = []
+        scene_jobs: list[tuple[int, Path, Path, float, str, float, float, str, list[AnimatedLayer] | None, float, float]] = []
         prev_mood: str | None = None
         for idx, sc in enumerate(scenes):
             sc_num = int(sc["scene"])
@@ -1115,16 +1299,32 @@ def export_episode(
             aud_path = project_dir / sc["audio"]
             aud_dur = probe_duration(aud_path)
             lead_in = 0.22
-            tail_pad = 0.90 if idx == len(scenes) - 1 else 0.40
+            is_last = idx == len(scenes) - 1
+            if is_last:
+                if pkg["outroStyle"] == "smash_black_endscreen":
+                    tail_pad = 0.55
+                elif pkg["outroStyle"] in {"linger_endscreen", "finale_credits"}:
+                    tail_pad = max(0.90, pkg["landingSec"])
+                else:
+                    tail_pad = 0.85
+            else:
+                tail_pad = 0.40
             scene_dur = lead_in + aud_dur + tail_pad
 
             fade_in = 0.35 if (idx == 0 or (prev_mood is not None and prev_mood != mood)) else 0.0
-            next_mood = scenes[idx + 1].get("mood", "cold") if idx + 1 < len(scenes) else mood
-            fade_out = 0.30 if (idx == len(scenes) - 1 or next_mood != mood) else 0.0
+            next_mood = scenes[idx + 1].get("mood", "cold") if not is_last else mood
+            if is_last:
+                fade_out = 0.0 if pkg["outroStyle"] == "smash_black_endscreen" else 0.45
+            else:
+                fade_out = 0.30 if next_mood != mood else 0.0
+
+            ov = scene1_overlays if idx == 0 else None
+            ov_start = 0.35 if ov else 0.0
+            ov_dur = min(pkg["overlayDurationSec"], max(1.8, scene_dur - 0.55)) if ov else 0.0
 
             cpath = tmp / f"clip_sc_{sc_num:02d}.mp4"
             clip_paths.append(cpath)
-            scene_jobs.append((sc_num, project_dir / sc["image"], cpath, scene_dur, camera, fade_in, fade_out, mood))
+            scene_jobs.append((sc_num, project_dir / sc["image"], cpath, scene_dur, camera, fade_in, fade_out, mood, ov, ov_start, ov_dur))
 
             voice_start = cursor + lead_in
             voice_tracks.append((voice_start, aud_path))
@@ -1150,12 +1350,13 @@ def export_episode(
             try:
                 while True:
                     try:
-                        sc_n, img_p, out_p, dur, cam, fi, fo, md = job_q.get_nowait()
+                        sc_n, img_p, out_p, dur, cam, fi, fo, md, ov, ov_st, ov_du = job_q.get_nowait()
                     except queue.Empty:
                         break
                     try:
                         render_image_clip(
-                            img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo, use_gpu_shader
+                            img_p, out_p, dur, cam, width, height, fps, upscale_w, inter_enc, fi, fo, use_gpu_shader,
+                            overlays=ov, overlay_start_s=ov_st, overlay_dur_s=ov_du,
                         )
                         print(f"  Scene {sc_n:02d}/{len(scenes)} done ({dur:.1f}s, {cam}, {md})")
                     finally:
@@ -1175,16 +1376,47 @@ def export_episode(
         if worker_errors:
             raise worker_errors[0]
 
-        end_dur = 7.5
-        print(f"[3/5] Rendering YouTube End Screen ({end_dur:.1f}s)...")
-        end_clip = tmp / "clip_end.mp4"
-        render_end_card(
-            project_dir / scenes[-1]["image"], end_clip, next_ep_label, end_prompt,
-            width, height, fps, title_color, accent_color, font_title, font_sub, font_body, inter_enc, dur_s=end_dur,
-        )
-        clip_paths.append(end_clip)
-        mood_spans.append((cursor, cursor + end_dur, "cold"))
-        total_dur = cursor + end_dur
+        # Step 3: Two-Beat Outro (Beat 1 Narrative Landing + Beat 2 Living YouTube End Screen)
+        if pkg["outroStyle"] == "smash_black_endscreen":
+            land_dur = pkg["landingSec"]
+            print(f"[3/5] Rendering Two-Beat Outro: Smash-Black ({land_dur:.1f}s) + End Screen ({pkg['endScreenSec']:.1f}s)...")
+            black_clip = tmp / "clip_end_landing.mp4"
+            render_smash_black_clip(black_clip, title_style, width, height, fps, inter_enc, dur_s=land_dur)
+            clip_paths.append(black_clip)
+            mood_spans.append((cursor, cursor + land_dur, "cold"))
+            cursor += land_dur
+
+        if pkg["outroStyle"] != "hard_cut":
+            end_dur = pkg["endScreenSec"]
+            if pkg["outroStyle"] != "smash_black_endscreen":
+                print(f"[3/5] Rendering Living YouTube End Screen ({end_dur:.1f}s, layout={pkg['endScreenLayout']}, bg={pkg['backgroundMotion']})...")
+            end_clip = tmp / "clip_end.mp4"
+            try:
+                render_end_screen_clip(
+                    project_dir / scenes[-1]["image"], end_clip,
+                    series_title=series_title,
+                    season_num=season_num,
+                    next_ep_number=next_ep_num,
+                    next_ep_title=next_ep_title,
+                    style=title_style,
+                    width=width, height=height, fps=fps, upscale_w=upscale_w, enc_args=inter_enc,
+                    dur_s=end_dur,
+                    layout=pkg["endScreenLayout"],
+                    episode_type=pkg["episodeType"],
+                    background_motion=pkg["backgroundMotion"],
+                    headline_text=pkg["headlineText"],
+                    cta_text=pkg["ctaText"],
+                    show_next_episode=pkg["showNextEpisode"],
+                    use_gpu_shader=use_gpu_shader,
+                )
+            finally:
+                _release_gl_pipeline()
+            clip_paths.append(end_clip)
+            mood_spans.append((cursor, cursor + end_dur, "cold"))
+            total_dur = cursor + end_dur
+        else:
+            print("[3/5] Outro style: hard_cut (no End Screen).")
+            total_dur = cursor
 
         print("[4/5] Concatenating video & mixing broadcast audio...")
         concat_txt = tmp / "concat.txt"
@@ -1276,7 +1508,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Export a Google Flow Story Studio episode to YouTube MP4 + SRT")
     parser.add_argument("project_dir", help="Path to project directory containing story_config.json")
     parser.add_argument("episode", help="Episode ID, e.g. ep01")
-    parser.add_argument("--no-cold-open", action="store_true", help="Skip the 5-6s cold-open tease")
+    parser.add_argument("--no-cold-open", action="store_true", help="Disable cold-open tease (default)")
+    parser.add_argument("--cold-open", action="store_true", help="Opt in to legacy cold-open tease")
+    parser.add_argument(
+        "--intro-style",
+        choices=["title_over_scene1", "cold_start", "micro_sting"],
+        default=None,
+        help="Override intro style (default: micro_sting on pilot/standalone, title_over_scene1 on Ep 02+)",
+    )
+    parser.add_argument(
+        "--outro-style",
+        choices=["linger_endscreen", "smash_black_endscreen", "finale_credits", "hard_cut"],
+        default=None,
+        help="Override outro style (default: derived from episodeType)",
+    )
+    parser.add_argument(
+        "--title-preset",
+        choices=sorted(TITLE_PRESETS.keys()),
+        default=None,
+        help="Override typography/mood preset for titles and end screen",
+    )
     parser.add_argument("--audio-mode", choices=["gentle_music", "narration_only"], default=None)
     parser.add_argument("--encoder", choices=["auto", "amf", "nvenc", "qsv", "videotoolbox", "cpu"], default="auto")
     parser.add_argument("--workers", type=int, default=4, help="Parallel scene rendering workers (default: 4)")
@@ -1314,7 +1565,13 @@ def main() -> None:
             _release_gl_pipeline()
         print(f"DONE! Test clip: {out_test}")
         return
-    export_episode(project_dir, args.episode, not args.no_cold_open, args.audio_mode, args.encoder, args.workers, args.skip_gates)
+    co_override = True if args.cold_open else (False if args.no_cold_open else None)
+    export_episode(
+        project_dir, args.episode, co_override, args.audio_mode, args.encoder, args.workers, args.skip_gates,
+        intro_style_override=args.intro_style,
+        outro_style_override=args.outro_style,
+        title_preset_override=args.title_preset,
+    )
 
 
 if __name__ == "__main__":

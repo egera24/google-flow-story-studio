@@ -8,14 +8,15 @@ description: Export any Google Flow Story Studio episode into a YouTube-ready 10
 Use this skill **only after the user explicitly approves** exporting an episode to YouTube video.
 
 ## YouTube Storytelling Standards Built Into `export_video.py`
-- **Opening Hook:** Optional 5–6s dramatic cold-open tease (3-shot montage + voice hook) → 2.2s slam title card (`--no-cold-open` disables it).
+- **Story-Dependent Modern Intro (Zero Auto-Spoilers):** Auto-spliced cold opens are **OFF by default** so episodes never spoil their own payoff. Intro adapts to `episodeType`: `title_over_scene1` *(default for Ep 02+, 0.0s dead air — restrained tracked title fades over Scene 1)*, `micro_sting` *(1.8s atmospheric plate card for Pilots / Standalones)*, or `cold_start` *(direct in-media-res)*.
+- **Anti-Slop Bundled OFL Typography (`title_renderer.py`):** 2× supersampled RGBA overlays using 6 bundled open-source OFL font archetypes (`gothic_whimsy`, `prestige_drama`, `noir_mystery`, `scifi_clean`, `cozy_storybook`, `pulp_adventure`) with native lining numerals, soft directional scrims (zero black outlines), story-derived palettes from `colorPalettes`, and subtle film grain.
 - **Zero-Jitter Visual Comfort:** Uses a **true float32 sub-pixel bicubic camera engine** (OpenGL 3.3 GPU shader via `moderngl`, with PyTorch CPU bicubic and NumPy CPU bilinear fallbacks, cosine ease-in/out, piped to FFmpeg) — eliminating FFmpeg `zoompan`'s integer-truncation pixel-shudder completely (`0.000 px` wobble), with rock-steady `static` holds and no jarring oscillatory screen-shake.
 - **Clean, Gentle Audio (Zero Harsh SFX):** Removes buzzy/synthetic procedural SFX. Supports:
   - `--audio-mode gentle_music` *(default)*: crisp narration + whisper-soft low-passed (`1.4 kHz`), 2 kHz vocal-pocket EQ-carved, auto-ducked ambient music bed.
   - `--audio-mode narration_only`: pure mastered narration with zero music or SFX.
 - **Broadcast Mastering:** 2-pass EBU R128 loudness normalization to YouTube's **`-14 LUFS`** integrated loudness with a true-peak limiter (`<= -0.3 dBTP`), `48 kHz` stereo AAC `192 kbps`.
 - **Video Compatibility:** `1920×1080`, `30 fps`, H.264 High (`yuv420p`, `bt709` TV color range, `+faststart`).
-- **YouTube End Screen & SEO Captions:** 7.5s blurred atmospheric cliffhanger card (*Next Episode* teaser with clear lower zones for YouTube End Screen elements) + broadcast-wrapped `.srt` file (max 42 chars/line, 2 lines/cue).
+- **Two-Beat Outro & YouTube Safe-Zone End Screen:** Beat 1 narrative landing (`1.4s` smash-cut to black on `cliffhanger`, or `1.5s` slow linger on `standard`) + Beat 2 living `slow-drift` asymmetric `right_card` End Screen (`7.5–8.0s`, or `10.5s` on `season_finale`) keeping `x:1140–1790, y:320–686` clean for YouTube's native Next Episode card & Subscribe badge, with zero hardcoded `"TO BE CONTINUED..."` or `"SUBSCRIBE..."` slop copy + broadcast-wrapped `.srt` file (max 42 chars/line, 2 lines/cue).
 
 ## Export Command
 `export_video.py` automatically verifies the fail-closed SHA-256 ledger (`episodes/epXX/gate_status.json`) for `lint`, `images_precheck`, `visual_qc`, `audio_qa`, and `audio_review` before rendering, and aborts if any upstream asset changed since its last QC pass.
