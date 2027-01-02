@@ -105,6 +105,7 @@ def launch_context(playwright: Any, profile_dir: Path, headless: bool, channel: 
 
     channels_to_try = [channel] if channel else ["chrome", "msedge", None]
     last_err: Exception | None = None
+    profile_locked = False
     for ch in channels_to_try:
         try:
             kwargs = dict(launch_kwargs)
@@ -112,8 +113,15 @@ def launch_context(playwright: Any, profile_dir: Path, headless: bool, channel: 
                 kwargs["channel"] = ch
             return playwright.chromium.launch_persistent_context(**kwargs)
         except Exception as exc:
+            if "Target page, context or browser has been closed" in str(exc):
+                profile_locked = True
             last_err = exc
             continue
+    if profile_locked:
+        raise RuntimeError(
+            f"Chrome persistent profile '{profile_dir}' is currently in use by another running Chrome window. "
+            "Close the Chrome window using that profile and retry (or pass a different --profile-dir)."
+        )
     raise RuntimeError(
         f"Failed to launch Chrome/Edge/Chromium persistent context: {last_err}"
     )

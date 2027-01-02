@@ -24,6 +24,8 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
+import random
 import re
 import sys
 from pathlib import Path
@@ -192,6 +194,298 @@ def compute_images_hash(project_dir: Path, ep_id: str) -> str | None:
     return h.hexdigest()
 
 
+def compute_scene_image_hashes(project_dir: Path, ep_id: str) -> dict[str, str]:
+    """Returns {str(scene_num): sha256} for every scene whose image file exists."""
+    _, ep = _load_episode(project_dir, ep_id)
+    if not ep or not ep.get("scenes"):
+        return {}
+    out: dict[str, str] = {}
+    for sc in sorted(ep["scenes"], key=lambda s: int(s.get("scene", 0))):
+        num = int(sc.get("scene", 0))
+        img_rel = sc.get("image", f"episodes/{ep_id}/images/scene_{num:02d}.jpg")
+        img_path = project_dir / img_rel
+        if img_path.exists() and img_path.is_file():
+            out[str(num)] = _sha256_file(img_path)
+    return out
+
+
+def compute_scene_text_hashes(project_dir: Path, ep_id: str) -> dict[str, str]:
+    """Returns {str(scene_num): sha256} over narration/alignment-relevant fields."""
+    _, ep = _load_episode(project_dir, ep_id)
+    if not ep or not ep.get("scenes"):
+        return {}
+    out: dict[str, str] = {}
+    for sc in sorted(ep["scenes"], key=lambda s: int(s.get("scene", 0))):
+        num = int(sc.get("scene", 0))
+        vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+        payload = {
+            "scene": num,
+            "title": sc.get("title"),
+            "speaker": sc.get("speaker"),
+            "speakerOffscreen": sc.get("speakerOffscreen", False),
+            "text": sc.get("text"),
+            "shotScale": vs.get("shotScale") or sc.get("shotScale"),
+            "lightingMood": vs.get("lightingMood") or sc.get("lightingMood"),
+            "atomicAction": vs.get("atomicAction"),
+        }
+        out[str(num)] = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    return out
+
+
+def compute_scene_continuity_dep_hashes(project_dir: Path, ep_id: str) -> dict[str, str]:
+    """
+    Returns {str(scene_num): sha256} over each scene's continuity dependencies:
+    its active character/prop anchor images+traits, its cameraZone/statePlate image,
+    and applicable setMap invariants. Changing an unrelated character anchor does NOT
+    invalidate scenes where that character does not appear.
+    """
+    _, ep = _load_episode(project_dir, ep_id)
+    cfg = _load_json_optional(project_dir / "story_config.json") or {}
+    if not ep or not ep.get("scenes"):
+        return {}
+
+    anchor_index: dict[str, dict] = {}
+    for grp in ("characters", "props", "locations"):
+        for item in (cfg.get("anchors") or {}).get(grp, []) or []:
+            if isinstance(item, dict) and item.get("id"):
+                anchor_index[str(item["id"])] = item
+
+    def _file_sig(rel: str | None) -> str:
+        if not rel:
+            return "none"
+        p = project_dir / rel
+        return _sha256_file(p) if (p.exists() and p.is_file()) else f"MISSING:{rel}"
+
+    sp_map: dict[str, dict] = {}
+    raw_sp = ep.get("statePlates")
+    if isinstance(raw_sp, dict):
+        for k, v in raw_sp.items():
+            if isinstance(v, dict):
+                sp_map[str(k)] = v
+    elif isinstance(raw_sp, list):
+        for v in raw_sp:
+            if isinstance(v, dict) and v.get("id"):
+                sp_map[str(v["id"])] = v
+
+    out: dict[str, str] = {}
+    for sc in sorted(ep["scenes"], key=lambda s: int(s.get("scene", 0))):
+        num = int(sc.get("scene", 0))
+        vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+        zone = str(vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
+        sp_id = str(vs.get("statePlateId") or sc.get("statePlateId") or "").strip()
+
+        active_ids: set[str] = set()
+        for s in (vs.get("subjects") or []):
+            if isinstance(s, dict) and s.get("id"):
+                active_ids.add(str(s["id"]))
+        for p in (vs.get("activeProps") or []):
+            if isinstance(p, dict) and p.get("id"):
+                active_ids.add(str(p["id"]))
+            elif isinstance(p, str):
+                active_ids.add(p)
+        for a in (sc.get("anchors") or []):
+            active_ids.add(str(a))
+        for c in (sc.get("expectedContainerCast") or []):
+            active_ids.add(str(c))
+
+        anchor_sigs = {}
+        for aid in sorted(active_ids):
+            item = anchor_index.get(aid)
+            if item:
+                anchor_sigs[aid] = {
+                    "img": _file_sig(item.get("localImage")),
+                    "immutableTraits": item.get("immutableTraits"),
+                    "forbiddenTraits": item.get("forbiddenTraits"),
+                    "silhouetteLock": item.get("silhouetteLock"),
+                    "scaleRuler": item.get("scaleRuler"),
+                }
+
+        plate_sig = "none"
+        invariants_sig = []
+        for set_cfg in (cfg.get("setMaps") or {}).values():
+            if not isinstance(set_cfg, dict):
+                continue
+            cz = (set_cfg.get("cameraZones") or {}).get(zone)
+            mp = (set_cfg.get("masterPlates") or {}).get(zone)
+            if cz is not None or mp is not None:
+                rel = cz.get("localImage") if isinstance(cz, dict) else mp
+                plate_sig = _file_sig(rel or mp)
+                for inv in (set_cfg.get("invariants") or []):
+                    if isinstance(inv, dict):
+                        applies = inv.get("appliesToZones") or []
+                        if not applies or not zone or zone in applies:
+                            invariants_sig.append(inv)
+                break
+
+        sp_sig = _file_sig(sp_map[sp_id].get("localImage")) if sp_id in sp_map else "none"
+        payload = {
+            "zone": zone,
+            "plate": plate_sig,
+            "statePlate": sp_sig,
+            "anchors": anchor_sigs,
+            "invariants": invariants_sig,
+            "physicsRules": cfg.get("physicsRules"),
+        }
+        out[str(num)] = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    return out
+
+
+DEFAULT_QC_RUBRIC_VERSION = "visual-qc-v3"
+
+
+def anchor_cache_path(project_dir: Path) -> Path:
+    return project_dir / ".qa_cache" / "anchors_cache.json"
+
+
+def load_anchor_audit_cache(
+    project_dir: Path,
+    anchors_sha256: str,
+    rubric_version: str = DEFAULT_QC_RUBRIC_VERSION,
+) -> dict | None:
+    p = anchor_cache_path(project_dir)
+    doc = _load_json_optional(p)
+    if not isinstance(doc, dict):
+        return None
+    entry = (doc.get("entries") or {}).get(anchors_sha256)
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("anchor_sheet_passed") is not True:
+        return None
+    if entry.get("rubric_version") != rubric_version:
+        return None
+    return entry
+
+
+def save_anchor_audit_cache(
+    project_dir: Path,
+    anchors_sha256: str,
+    anchor_plates: list,
+    rubric_version: str = DEFAULT_QC_RUBRIC_VERSION,
+    model_id: str = "",
+    auditor_id: str = "",
+) -> Path:
+    p = anchor_cache_path(project_dir)
+    doc = _load_json_optional(p)
+    if not isinstance(doc, dict):
+        doc = {"schemaVersion": 1, "entries": {}}
+    doc.setdefault("entries", {})[anchors_sha256] = {
+        "anchor_sheet_passed": True,
+        "anchor_plates": anchor_plates if isinstance(anchor_plates, list) else [],
+        "rubric_version": rubric_version,
+        "model_id": model_id,
+        "auditor_id": auditor_id,
+        "cached_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return p
+
+
+def compute_delta_qc_plan(
+    project_dir: Path,
+    ep_id: str,
+    rubric_version: str = DEFAULT_QC_RUBRIC_VERSION,
+    include_neighbors: bool = True,
+) -> dict:
+    """
+    Computes which scenes actually require Gate 1 (continuity) and Gate 2 (alignment)
+    re-auditing based on per-scene image hashes, continuity dependency hashes, and text hashes.
+    Fail-closed: missing/malformed prior facts or failed/uncertain scenes are always marked dirty.
+    """
+    _, ep = _load_episode(project_dir, ep_id)
+    if not ep or not ep.get("scenes"):
+        raise ValueError(f"Missing or empty episode.json for {ep_id}")
+
+    all_scenes = sorted(int(sc["scene"]) for sc in ep["scenes"] if "scene" in sc)
+    all_set = set(all_scenes)
+    img_hashes = compute_scene_image_hashes(project_dir, ep_id)
+    txt_hashes = compute_scene_text_hashes(project_dir, ep_id)
+    dep_hashes = compute_scene_continuity_dep_hashes(project_dir, ep_id)
+    anchors_sha = compute_anchors_hash(project_dir, ep_id=ep_id)
+
+    cached_anchor = load_anchor_audit_cache(project_dir, anchors_sha, rubric_version=rubric_version)
+    anchor_audit_cached = cached_anchor is not None
+
+    ep_dir = project_dir / "episodes" / ep_id
+    prior_facts = _load_json_optional(ep_dir / "visual_facts.json") or {}
+    prior_align = _load_json_optional(ep_dir / "alignment_facts.json") or {}
+
+    facts_by_scene: dict[int, dict] = {}
+    if prior_facts.get("anchor_sheet_passed") is True:
+        for item in prior_facts.get("scenes", []) or []:
+            if isinstance(item, dict) and "scene" in item:
+                facts_by_scene[int(item["scene"])] = item
+
+    align_by_scene: dict[int, dict] = {}
+    for item in prior_align.get("scenes", []) or []:
+        if isinstance(item, dict) and "scene" in item:
+            align_by_scene[int(item["scene"])] = item
+
+    g1_direct_dirty: set[int] = set()
+    g2_direct_dirty: set[int] = set()
+
+    for s in all_scenes:
+        ks = str(s)
+        cur_img = img_hashes.get(ks)
+        if not cur_img:
+            g1_direct_dirty.add(s)
+            g2_direct_dirty.add(s)
+            continue
+
+        pf = facts_by_scene.get(s)
+        g1_ok = False
+        if pf and pf.get("image_sha256") == cur_img and pf.get("continuity_dep_sha256") == dep_hashes.get(ks):
+            if pf.get("rubric_version", rubric_version) == rubric_version:
+                checks = pf.get("checks") if isinstance(pf.get("checks"), dict) else {}
+                if checks and all(
+                    isinstance(v, dict) and str(v.get("status", "")).lower() in ("pass", "occluded", "not_applicable")
+                    for v in checks.values()
+                ):
+                    g1_ok = True
+        if not g1_ok:
+            g1_direct_dirty.add(s)
+
+        pa = align_by_scene.get(s)
+        g2_ok = False
+        if pa and pa.get("image_sha256") == cur_img and pa.get("text_sha256") == txt_hashes.get(ks):
+            if pa.get("rubric_version", rubric_version) == rubric_version:
+                if str(pa.get("status", "")).lower() == "pass":
+                    g2_ok = True
+        if not g2_ok:
+            g2_direct_dirty.add(s)
+
+    def _expand_neighbors(dirty: set[int]) -> list[int]:
+        if not include_neighbors or not dirty or len(dirty) == len(all_scenes):
+            return sorted(dirty)
+        expanded = set(dirty)
+        for s in list(dirty):
+            if (s - 1) in all_set:
+                expanded.add(s - 1)
+            if (s + 1) in all_set:
+                expanded.add(s + 1)
+        return sorted(expanded)
+
+    g1_dirty = _expand_neighbors(g1_direct_dirty)
+    g2_dirty = _expand_neighbors(g2_direct_dirty)
+    return {
+        "schemaVersion": 1,
+        "episode": ep_id,
+        "rubric_version": rubric_version,
+        "anchors_sha256": anchors_sha,
+        "anchor_audit_cached": anchor_audit_cached,
+        "total_scenes": len(all_scenes),
+        "dirty_scenes_gate1": g1_dirty,
+        "reusable_scenes_gate1": sorted(all_set - set(g1_dirty)),
+        "dirty_scenes_gate2": g2_dirty,
+        "reusable_scenes_gate2": sorted(all_set - set(g2_dirty)),
+        "scene_image_hashes": img_hashes,
+        "scene_text_hashes": txt_hashes,
+        "scene_continuity_dep_hashes": dep_hashes,
+    }
+
+
 def compute_audio_hash(project_dir: Path, ep_id: str) -> str | None:
     _, ep = _load_episode(project_dir, ep_id)
     if not ep or not ep.get("scenes"):
@@ -309,6 +603,52 @@ def _strict_nonneg_int(val, field: str) -> int:
     return val
 
 
+def compute_economy_audit_sample(
+    dirty_scenes: list[int],
+    escalated_scenes: list[int],
+    high_risk_scenes: list[int] | None = None,
+    *,
+    sample_rate: float = 0.25,
+    seed: str | int = "economy-v1",
+) -> dict:
+    """
+    Computes the mandatory Pass 2 independent cross-model audit set for ECONOMY Cascade QC:
+      - 100% of escalated (fail/uncertain/low-confidence) scenes
+      - 100% of high-risk scenes
+      - Random `sample_rate` (default 25%, min 1 if clean scenes exist) of remaining clean scenes
+    """
+    dirty_set = sorted(set(int(s) for s in dirty_scenes))
+    esc_set = sorted(set(int(s) for s in escalated_scenes) & set(dirty_set))
+    hr_set = sorted(set(int(s) for s in (high_risk_scenes or [])) & set(dirty_set))
+    mandatory = set(esc_set) | set(hr_set)
+    clean_pool = [s for s in dirty_set if s not in mandatory]
+
+    clean_sample: list[int] = []
+    if clean_pool and sample_rate > 0:
+        k = max(1, math.ceil(len(clean_pool) * sample_rate))
+        rng = random.Random(str(seed))
+        clean_sample = sorted(rng.sample(clean_pool, min(k, len(clean_pool))))
+
+    audit_scenes = sorted(mandatory | set(clean_sample))
+    return {
+        "dirty_scenes": dirty_set,
+        "escalated_scenes": esc_set,
+        "high_risk_scenes": hr_set,
+        "clean_sample_scenes": clean_sample,
+        "audit_scenes": audit_scenes,
+        "sample_rate": sample_rate,
+    }
+
+
+def _is_valid_auditor_id(auditor_id: str) -> bool:
+    """Accepts Antigravity conversation UUIDs or external-agent run IDs (ext:<provider>:<run_id>)."""
+    if not auditor_id:
+        return False
+    uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+    ext_re = re.compile(r"^ext:[a-z0-9_.-]+:[A-Za-z0-9_.-]{3,}$", re.IGNORECASE)
+    return bool(uuid_re.match(auditor_id) or ext_re.match(auditor_id))
+
+
 def _validate_critic_model(model_name: str, field_name: str, cfg: dict | None, writer_family: str) -> None:
     if not model_name:
         raise ValueError(f"Cannot record visual_qc PASS: missing '{field_name}' in visual_qc_result.json")
@@ -324,10 +664,17 @@ def _validate_critic_model(model_name: str, field_name: str, cfg: dict | None, w
         for k in ("criticModel", "criticFallbackModel"):
             if qc.get(k) and qc[k] not in allowed:
                 allowed.append(qc[k])
+        gate_fb = qc.get("gateModelFallbacks")
+        if isinstance(gate_fb, dict):
+            for lst in gate_fb.values():
+                if isinstance(lst, list):
+                    for m in lst:
+                        if m and m not in allowed:
+                            allowed.append(m)
         if allowed and model_name not in allowed:
             raise ValueError(
                 f"Cannot record visual_qc PASS: '{field_name}' ('{model_name}') is not in "
-                f"story_config.json criticModelPreference {allowed}"
+                f"story_config.json criticModelPreference / gateModelFallbacks {allowed}"
             )
 
 
@@ -387,7 +734,6 @@ def _validate_visual_qc_evidence(
     if qc_data.get("anchor_sheet_passed") is not True:
         raise ValueError("Cannot record visual_qc PASS: anchor_sheet_passed must be true in visual_qc_result.json")
 
-    uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
     g1_id = str(qc_data.get("gate1_auditor_id", "") or "").strip()
     g1_model = str(qc_data.get("gate1_model", "") or "").strip()
     g2_passed = qc_data.get("gate2_passed")
@@ -399,17 +745,55 @@ def _validate_visual_qc_evidence(
         or ""
     ).strip()
 
-    if not uuid_re.match(g1_id):
-        raise ValueError("Cannot record visual_qc PASS: missing valid UUID 'gate1_auditor_id'")
-    if g2_passed is not True or not uuid_re.match(g2_id):
+    if not _is_valid_auditor_id(g1_id):
+        raise ValueError("Cannot record visual_qc PASS: missing valid UUID or ext:<provider>:<id> 'gate1_auditor_id'")
+    if g2_passed is not True or not _is_valid_auditor_id(g2_id):
         raise ValueError(
-            "Cannot record visual_qc PASS: Gate 2 (story-alignment-reviewer) must pass with valid UUID 'gate2_auditor_id' and 'gate2_passed': true"
+            "Cannot record visual_qc PASS: Gate 2 (story-alignment-reviewer) must pass with valid 'gate2_auditor_id' and 'gate2_passed': true"
         )
     if g1_id.lower() == g2_id.lower():
         raise ValueError("Cannot record visual_qc PASS: gate1_auditor_id and gate2_auditor_id must be distinct subagent runs")
 
     _validate_critic_model(g1_model, "gate1_model", cfg, writer_family)
     _validate_critic_model(g2_model, "gate2_model", cfg, writer_family)
+
+    # ECONOMY Cascade QC fail-closed disagreement tripwire
+    qc_mode = str(
+        qc_data.get("qc_mode")
+        or ((cfg or {}).get("qualityControl") or {}).get("qcMode")
+        or "STRICT"
+    ).strip().upper()
+    cascade_meta: dict = {"qc_mode": qc_mode}
+    if qc_mode == "ECONOMY":
+        audit_scenes_raw = qc_data.get("cascade_audit_scenes")
+        clean_sample_raw = qc_data.get("cascade_clean_sample_scenes") or []
+        if not isinstance(audit_scenes_raw, list) or not audit_scenes_raw:
+            raise ValueError(
+                "Cannot record visual_qc PASS in ECONOMY mode: 'cascade_audit_scenes' must list "
+                "the scenes audited by the independent Pass 2 cross-model auditor"
+            )
+        audit_set = {int(s) for s in audit_scenes_raw if not isinstance(s, bool)}
+        clean_sample_count = len([s for s in clean_sample_raw if not isinstance(s, bool)])
+        disagree = _strict_nonneg_int(qc_data.get("cascade_disagreement_count", 0), "cascade_disagreement_count")
+        crit_disagree = _strict_nonneg_int(
+            qc_data.get("cascade_critical_disagreement", 0), "cascade_critical_disagreement"
+        )
+        disagree_rate = (disagree / max(1, clean_sample_count)) if clean_sample_count > 0 else (1.0 if disagree > 0 else 0.0)
+        expanded_to_full = expected_scenes.issubset(audit_set)
+        if (crit_disagree > 0 or disagree_rate > 0.02) and not expanded_to_full:
+            raise ValueError(
+                f"Cannot record visual_qc PASS in ECONOMY mode: Pass 2 disagreement tripwire fired "
+                f"(critical={crit_disagree}, rate={disagree_rate:.1%} > 2.0%) — must expand Pass 2 audit to 100% of scenes"
+            )
+        cascade_meta.update(
+            {
+                "cascade_audit_count": len(audit_set),
+                "cascade_clean_sample_count": clean_sample_count,
+                "cascade_disagreement_count": disagree,
+                "cascade_disagreement_rate": round(disagree_rate, 4),
+                "cascade_expanded_to_full": expanded_to_full,
+            }
+        )
 
     audited_raw = qc_data.get("audited_scenes")
     if not isinstance(audited_raw, list):
@@ -473,16 +857,20 @@ def _validate_visual_qc_evidence(
             f"Cannot record visual_qc PASS: verify-facts failed ({len(fact_errors)} error(s)): {preview}{more}"
         )
 
+    reused_g1 = qc_data.get("reused_scenes_gate1") or []
+    delta_hit_rate = round(len(reused_g1) / max(1, len(expected_scenes)), 4) if isinstance(reused_g1, list) else 0.0
     return {
         "qc_json": str(jp.relative_to(project_dir).as_posix()) if jp.is_relative_to(project_dir) else str(jp),
         "qc_json_sha256": _sha256_file(jp),
         "facts_sha256": cur_facts,
         "alignment_sha256": cur_align,
         "audited_count": len(audited),
+        "delta_cache_hit_rate": delta_hit_rate,
         "gate1_auditor_id": g1_id,
         "gate1_model": g1_model,
         "gate2_auditor_id": g2_id,
         "gate2_model": g2_model,
+        **cascade_meta,
     }
 
 
@@ -500,6 +888,20 @@ def record_gate(
         qc_meta = _validate_visual_qc_evidence(
             project_dir, ep_id, qc_json_path=qc_json_path, report_path=report_path
         )
+        # Auto-cache passing Pass 0 anchor audit across episodes keyed by anchors_sha256
+        try:
+            facts_doc = _load_json_optional(project_dir / "episodes" / ep_id / "visual_facts.json") or {}
+            if facts_doc.get("anchor_sheet_passed") is True:
+                save_anchor_audit_cache(
+                    project_dir,
+                    compute_anchors_hash(project_dir, ep_id=ep_id),
+                    facts_doc.get("anchor_plates") or [],
+                    rubric_version=str(facts_doc.get("rubric_version") or DEFAULT_QC_RUBRIC_VERSION),
+                    model_id=str(qc_meta.get("gate1_model") or ""),
+                    auditor_id=str(qc_meta.get("gate1_auditor_id") or ""),
+                )
+        except OSError:
+            pass
 
     data = load_ledger(project_dir, ep_id)
     deps = GATE_DEPENDENCIES.get(gate_name, ("script",))
@@ -598,8 +1000,31 @@ def main() -> None:
     p_chk = sub.add_parser("check", help="Verify all required gates for a pipeline stage")
     p_chk.add_argument("--stage", choices=sorted(STAGE_REQUIREMENTS.keys()), default="export")
 
+    p_delta = sub.add_parser("delta-plan", help="Compute per-scene dirty vs reusable QC plan (JSON)")
+    p_delta.add_argument("--no-neighbors", action="store_true", help="Do not include +/-1 continuity neighbor scenes")
+    p_delta.add_argument("--rubric-version", default=DEFAULT_QC_RUBRIC_VERSION)
+    p_delta.add_argument("--write", action="store_true", help="Also write episodes/<epXX>/_qa/_delta_qc_plan_<epXX>.json")
+
     args = parser.parse_args()
     project_dir = Path(args.project_dir).resolve()
+
+    if args.cmd == "delta-plan":
+        plan = compute_delta_qc_plan(
+            project_dir,
+            args.episode,
+            rubric_version=args.rubric_version,
+            include_neighbors=not args.no_neighbors,
+        )
+        if args.write:
+            out_p = project_dir / "episodes" / args.episode / "_qa" / f"_delta_qc_plan_{args.episode}.json"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(
+            f"[DELTA-QC] {args.episode}: anchors_cached={plan['anchor_audit_cached']} | "
+            f"Gate1 dirty={len(plan['dirty_scenes_gate1'])}/{plan['total_scenes']} {plan['dirty_scenes_gate1']} | "
+            f"Gate2 dirty={len(plan['dirty_scenes_gate2'])}/{plan['total_scenes']} {plan['dirty_scenes_gate2']}"
+        )
+        sys.exit(0)
 
     if args.cmd == "record":
         try:

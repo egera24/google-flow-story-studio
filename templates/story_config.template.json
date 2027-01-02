@@ -34,15 +34,42 @@
     "maxRetriesPerScene": 2
   },
   "qualityControl": {
-    "criticModel": "Gemini Helium (High)",
+    "qcMode": "STRICT",
+    "criticModel": "Gemini Helium (Medium)",
     "criticFallbackModel": "Gemini Hydrogen (High)",
     "criticModelPreference": [
-      "Gemini Helium (High)",
+      "Gemini Helium (Medium)",
       "Gemini Hydrogen (High)",
-      "Gemini Carbon (High)",
-      "pro"
+      "Gemini Hydrogen (Medium)",
+      "Gemini Helium (Low)",
+      "Gemini Helium (High)",
+      "Gemini Neon (Medium)",
+      "pro",
+      "flash"
     ],
-    "writerModelNote": "Cross-model rule: never run Gate 0/1/2/3 critics on the same model family as the writer. Pick the first model in criticModelPreference whose family differs from the active writer model.",
+    "gateModelFallbacks": {
+      "storyCritic": [
+        "Gemini Helium (Medium)",
+        "Gemini Hydrogen (High)",
+        "Gemini Neon (Medium)"
+      ],
+      "continuity": [
+        "Gemini Helium (Medium)",
+        "Gemini Hydrogen (High)",
+        "Gemini Neon (Medium)"
+      ],
+      "alignment": [
+        "Gemini Hydrogen (Medium)",
+        "Gemini Helium (Low)",
+        "flash"
+      ],
+      "mediaQa": [
+        "Gemini Hydrogen (Medium)",
+        "Gemini Helium (Low)",
+        "flash"
+      ]
+    },
+    "writerModelNote": "Cross-model rule: never run Gate 0/1/2/3 critics on the same model family as the writer. Pick the first model in gateModelFallbacks.<gate> (or criticModelPreference) whose family differs from the active writer model; on quota error, automatically advance to the next eligible fallback.",
     "maxScriptRevisionPasses": 2,
     "maxWordsPerScene": 25,
     "minDialogueRatio": 0.40,

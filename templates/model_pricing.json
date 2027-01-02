@@ -1,26 +1,26 @@
 {
-  "_comment": "Optional user-editable estimated pricing table (USD per 1M tokens) keyed on internal Antigravity transcript model IDs (exact or prefix match). Always treated as estimated, never authoritative billing.",
+  "_comment": "Optional user-editable estimated pricing table (USD per 1M tokens) keyed on internal Antigravity transcript model IDs (exact or prefix match). Updated 2027-01-02 to official Google Antigravity standard API rates (~95% cache read discount). Always treated as estimated, never authoritative billing.",
   "currency": "USD",
   "per_million_tokens": {
-    "gemini-4-neon": {
-      "input_uncached": 1.25,
-      "cache_read": 0.125,
-      "output": 10.0
+    "gemini-4-carbon": {
+      "input_uncached": 4.00,
+      "cache_read": 0.20,
+      "output": 20.00
     },
-    "gemini-4-hydrogen": {
-      "input_uncached": 0.30,
-      "cache_read": 0.03,
-      "output": 2.50
+    "gemini-4-neon": {
+      "input_uncached": 3.00,
+      "cache_read": 0.15,
+      "output": 15.00
     },
     "gemini-helium": {
-      "input_uncached": 2.50,
-      "cache_read": 0.25,
-      "output": 15.0
+      "input_uncached": 1.50,
+      "cache_read": 0.075,
+      "output": 7.50
     },
-    "gemini-4-carbon": {
-      "input_uncached": 1.25,
-      "cache_read": 0.125,
-      "output": 10.0
+    "gemini-4-hydrogen": {
+      "input_uncached": 1.50,
+      "cache_read": 0.075,
+      "output": 7.50
     },
     "gemini-3.8-flash": {
       "input_uncached": 0.15,
@@ -28,14 +28,14 @@
       "output": 0.60
     },
     "claude-opus-4-6": {
-      "input_uncached": 15.0,
+      "input_uncached": 15.00,
       "cache_read": 1.50,
-      "output": 75.0
+      "output": 75.00
     },
     "claude-sonnet-5-5": {
-      "input_uncached": 3.0,
+      "input_uncached": 3.00,
       "cache_read": 0.30,
-      "output": 15.0
+      "output": 15.00
     }
   }
 }

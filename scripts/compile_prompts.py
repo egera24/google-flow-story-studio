@@ -373,6 +373,40 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
     return prompt, manifest, synced_anchors
 
 
+def _infer_generation_route(cfg: dict, sc: dict, manifest: list[dict]) -> tuple[str, str]:
+    """
+    Determines the optimal generation route ('single', 'wide_2k_crop', 'two_stage_composite')
+    and resolution ('1k' or '2k') to prevent upstream IP-block retries.
+    """
+    vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+    explicit_route = str(vs.get("route") or sc.get("route") or "").strip().lower()
+    res_pol = (cfg.get("flowSettings") or {}).get("resolutionPolicy") or {}
+    std_res = str(res_pol.get("standardScenes") or (cfg.get("flowSettings") or {}).get("resolution") or "1k").lower()
+    wide_res = str(res_pol.get("wideCropSources") or "2k").lower()
+
+    if explicit_route in ("wide_2k_crop", "crop_2k"):
+        return "wide_2k_crop", wide_res
+    if explicit_route in ("two_stage_composite", "two_stage"):
+        return "two_stage_composite", std_res
+
+    ip_risk_ids: set[str] = {str(x) for x in ((cfg.get("flowSettings") or {}).get("ipRiskCharacters") or [])}
+    for ch in (cfg.get("anchors") or {}).get("characters", []) or []:
+        if isinstance(ch, dict) and ch.get("ipSensitive") is True and ch.get("id"):
+            ip_risk_ids.add(str(ch["id"]))
+
+    if ip_risk_ids:
+        char_refs = [m.get("id") for m in manifest if m.get("role") in ("character", "character_identity") and m.get("id")]
+        risk_present = [c for c in char_refs if c in ip_risk_ids]
+        non_risk_present = [c for c in char_refs if c not in ip_risk_ids]
+        shot_scale = str(vs.get("shotScale") or "").lower()
+        if risk_present and non_risk_present:
+            return "two_stage_composite", std_res
+        if risk_present and shot_scale in ("close_up", "insert"):
+            return "wide_2k_crop", wide_res
+
+    return (explicit_route or "single"), std_res
+
+
 def compile_episode(project_dir: Path, ep_id: str, write: bool = True) -> dict:
     cfg_path = project_dir / "story_config.json"
     ep_path = project_dir / "episodes" / ep_id / "episode.json"
@@ -387,42 +421,79 @@ def compile_episode(project_dir: Path, ep_id: str, write: bool = True) -> dict:
     compiled_count = 0
     changed_scenes: list[int] = []
     word_counts: dict[int, int] = {}
+    gen_manifest_items: list[dict] = []
 
-    for sc in ep.get("scenes", []):
-        if not isinstance(sc.get("visualSpec"), dict):
-            continue
+    for sc in sorted(ep.get("scenes", []), key=lambda s: int(s.get("scene", 0))):
         num = int(sc.get("scene", 0))
-        prompt, manifest, anchors = compile_scene(cfg, ep, sc)
-        c_hash = compute_compiled_hash(prompt, manifest)
-        wc = len(re.findall(r"\b\w+(?:'\w+)?\b", prompt))
-        word_counts[num] = wc
-        compiled_count += 1
+        if isinstance(sc.get("visualSpec"), dict):
+            prompt, manifest, anchors = compile_scene(cfg, ep, sc)
+            c_hash = compute_compiled_hash(prompt, manifest)
+            wc = len(re.findall(r"\b\w+(?:'\w+)?\b", prompt))
+            word_counts[num] = wc
+            compiled_count += 1
 
-        if (
-            sc.get("prompt") != prompt
-            or sc.get("attachmentManifest") != manifest
-            or sc.get("promptCompiledHash") != c_hash
-        ):
-            changed_scenes.append(num)
-            if write:
-                sc["prompt"] = prompt
-                sc["attachmentManifest"] = manifest
-                if anchors:
-                    sc["anchors"] = anchors
-                sc["promptCompiledHash"] = c_hash
-                if sc["visualSpec"].get("cameraZone") and not sc.get("cameraZone"):
-                    sc["cameraZone"] = sc["visualSpec"]["cameraZone"]
+            if (
+                sc.get("prompt") != prompt
+                or sc.get("attachmentManifest") != manifest
+                or sc.get("promptCompiledHash") != c_hash
+            ):
+                changed_scenes.append(num)
+                if write:
+                    sc["prompt"] = prompt
+                    sc["attachmentManifest"] = manifest
+                    if anchors:
+                        sc["anchors"] = anchors
+                    sc["promptCompiledHash"] = c_hash
+                    if sc["visualSpec"].get("cameraZone") and not sc.get("cameraZone"):
+                        sc["cameraZone"] = sc["visualSpec"]["cameraZone"]
+        else:
+            prompt = str(sc.get("prompt") or "")
+            manifest = sc.get("attachmentManifest") if isinstance(sc.get("attachmentManifest"), list) else []
+            c_hash = str(sc.get("promptCompiledHash") or compute_compiled_hash(prompt, manifest))
+
+        route, res = _infer_generation_route(cfg, sc, manifest)
+        gen_manifest_items.append(
+            {
+                "scene": num,
+                "outputPath": sc.get("image", f"episodes/{ep_id}/images/scene_{num:02d}.jpg"),
+                "route": route,
+                "resolution": res,
+                "prompt": prompt,
+                "attachmentManifest": manifest,
+                "promptCompiledHash": c_hash,
+            }
+        )
 
     if write and changed_scenes:
         tmp = ep_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(ep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(ep_path)
 
+    if write:
+        ws = cfg.get("flowWorkspace") or {}
+        prod_url = str(((ws.get("productionProject") or {}).get("url")) or cfg.get("flowProjectUrl") or "").strip()
+        man_path = project_dir / "episodes" / ep_id / "_qa" / "generation_manifest.json"
+        man_path.parent.mkdir(parents=True, exist_ok=True)
+        man_doc = {
+            "schemaVersion": 1,
+            "episode": ep_id,
+            "productionProjectUrl": prod_url,
+            "flowSettings": {
+                "mode": (cfg.get("flowSettings") or {}).get("mode", "image_only"),
+                "aspectRatio": (cfg.get("flowSettings") or {}).get("aspectRatio", "16:9"),
+                "model": (cfg.get("flowSettings") or {}).get("model", "Nano Banana 3"),
+                "outputs": (cfg.get("flowSettings") or {}).get("outputs", 1),
+            },
+            "scenes": gen_manifest_items,
+        }
+        man_path.write_text(json.dumps(man_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     return {
         "episode": ep_id,
         "compiled_count": compiled_count,
         "changed_scenes": changed_scenes,
         "word_counts": word_counts,
+        "manifest_count": len(gen_manifest_items),
     }
 
 

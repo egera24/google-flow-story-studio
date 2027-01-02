@@ -26,8 +26,8 @@ When asked to audit a new series before Episode 1:
 
 ## Mode B — Episode Script Audit (During `flow-episode-producer`, BEFORE Google Flow)
 When asked to audit an episode (`epXX`):
-1. Read `story_config.json`, `story_state.json`, `STORY_BIBLE.md` (or season bible), `episodes/epXX/episode.json`, and — if `epXX > ep01` — the **last 5 scenes** of `episodes/ep(XX-1)/episode.json`.
-2. Evaluate EVERY axis using these concrete **Fail Conditions**:
+1. Read `episodes/epXX/_qa/_brief_gate0_epXX.json` (compact brief containing `storyState`, `previousEpisodeTail`, `characters` voice fingerprints, `qualityControl` rules, and episode scenes without prompt/3D/TTS bloat; only open `STORY_BIBLE.md` if a series-wide clue/twist needs cross-checking).
+2. Evaluate EVERY axis using these concrete **Fail Conditions** *(note: word-count pacing, dialogue ratio, breathing-room holds, caption-action overlap, and vocative stuffing are pre-checked deterministically by `lint_prompts.py`—focus your judgment on story craft, epistemics, voice, and subtext)*:
 
    1. **Continuity & Epistemic Integrity:**
       - *FAIL* if Scene 1 does not honor the cliffhanger/ending state of `ep(XX-1)`.
@@ -66,7 +66,7 @@ When asked to audit an episode (`epXX`):
 When auditing a **user-written** `episodes/epXX/episode.json` BEFORE Google Flow:
 > **Strict Zero-Rewrite Rule (Preserve Authorial Voice):** You are a **read-only Continuity Editor**, NEVER a rewriter. **Do NOT rewrite, paraphrase, or polish the author's prose, dialogue, rhythm, or style.** Do NOT flag stylistic preferences, pacing taste, or "AI-slop" opinions unless the user explicitly asks for developmental notes.
 
-1. Read `story_config.json`, `story_state.json`, `STORY_BIBLE.md` (if present), `episodes/epXX/episode.json`, and — if `epXX > ep01` — the **last 5 scenes** of `episodes/ep(XX-1)/episode.json`.
+1. Read `episodes/epXX/_qa/_brief_gate0_epXX.json` (only open `STORY_BIBLE.md` if a series-wide rule needs verification).
 2. Audit **ONLY objective continuity & visual stageability**:
    - **Timeline & Episode Handoff:** Does Scene 1 contradict the ending/cliffhanger state of `ep(XX-1)`?
    - **Epistemic Integrity:** Does any character mention a clue, secret, or event they were not present to witness (per `story_state.json -> characterStates`)?

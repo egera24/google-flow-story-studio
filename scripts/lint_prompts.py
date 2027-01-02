@@ -780,6 +780,52 @@ def lint_episode(
                     "or set formalRegister: true in story_config.json)"
                 )
 
+        # Deterministic Gate 0 checks migrated from story-critic (zero LLM tokens):
+        # 1. Breathing-room / quiet contrast beats
+        if len(scene_word_counts) >= 14 and not any(w <= 6 for w in scene_word_counts):
+            warnings.append(
+                "Episode [BREATHING-ROOM-MISSING]: 0 quiet/short contrast beats (<=6 spoken words) across "
+                f"{len(scene_word_counts)} scenes; plant 1-2 short holds after intense spikes"
+            )
+
+        # 2. Caption-duplicating-atomicAction heuristic
+        _stop = {"the", "and", "that", "with", "from", "into", "onto", "over", "under", "their", "there", "this", "while", "about", "around"}
+        for sc in scenes:
+            vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else None
+            act = str((vs or {}).get("atomicAction") or "").strip()
+            txt = str(sc.get("text") or "").strip()
+            if act and txt:
+                act_w = {w for w in re.findall(r"[a-z]{5,}", act.lower()) if w not in _stop}
+                txt_w = {w for w in re.findall(r"[a-z]{5,}", txt.lower()) if w not in _stop}
+                if len(txt_w) >= 4 and len(act_w & txt_w) / len(txt_w) >= 0.65:
+                    warnings.append(
+                        f"Scene {int(sc.get('scene', 0)):02d} [CAPTION-DUP-ACTION]: spoken text heavily overlaps "
+                        "visualSpec.atomicAction (aim for audio-visual counterpoint instead of captioning the image)"
+                    )
+
+        # 3. Vocative name-stuffing in dialogue
+        char_names = [
+            str(ch.get("id", "")).replace("_", " ").strip()
+            for ch in (cfg.get("anchors") or {}).get("characters", []) or []
+            if isinstance(ch, dict) and len(str(ch.get("id", "")).strip()) >= 3
+        ]
+        if char_names and dialogue_scenes >= 6:
+            voc_pat = re.compile(
+                r"(?:^|[,.!?]\s+)(?:" + "|".join(re.escape(n) for n in char_names) + r")\s*[,!?]",
+                re.IGNORECASE,
+            )
+            voc_hits = sum(
+                1
+                for sc in scenes
+                if str(sc.get("speaker") or "narrator").strip().lower() != "narrator"
+                and voc_pat.search(str(sc.get("text") or ""))
+            )
+            if voc_hits / dialogue_scenes >= 0.40:
+                warnings.append(
+                    f"Episode [VOCATIVE-STUFFING]: {voc_hits}/{dialogue_scenes} dialogue lines ({voc_hits / dialogue_scenes:.0%}) "
+                    "address characters by name; trim repetitive face-to-face name-calling"
+                )
+
     return errors, warnings
 
 
