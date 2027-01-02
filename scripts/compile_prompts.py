@@ -298,12 +298,22 @@ def compile_scene(cfg: dict, ep: dict, sc: dict) -> tuple[str, list[dict], list[
             continue
         cid = str(subj.get("id", "")).strip()
         ch = _find_anchor(cfg, "characters", cid) or {}
+        framing = str(subj.get("framing") or "").strip().lower()
+        is_hand_only = framing in ("hand_only", "forearm_only") or bool(subj.get("omitBodyDescriptors"))
         alias = _clean_sentence(ch.get("promptAlias") or cid)
+        if is_hand_only:
+            # Strip parenthetical outfit/glasses cues so Flow doesn't hallucinate a full head/torso
+            alias = _clean_sentence(re.sub(r"\([^)]*\)", "", alias)) or cid
         details: list[str] = []
-        pos_surf = _clean_sentence(subj.get("surfaceOverride") or ch.get("positiveSurfacePhrase") or "")
+        if "surfaceOverride" in subj:
+            pos_surf = _clean_sentence(subj.get("surfaceOverride") or "")
+        elif is_hand_only:
+            pos_surf = ""
+        else:
+            pos_surf = _clean_sentence(ch.get("positiveSurfacePhrase") or "")
         if pos_surf:
             details.append(pos_surf)
-        ruler = _clean_sentence(subj.get("scaleRulerOverride") or ch.get("scaleRuler") or "")
+        ruler = "" if is_hand_only else _clean_sentence(subj.get("scaleRulerOverride") or ch.get("scaleRuler") or "")
         if ruler and (len(subjects) > 1 or active_props or shot_scale_key in ("wide", "medium_wide", "medium")):
             details.append(ruler)
         if subj.get("screenSide"):

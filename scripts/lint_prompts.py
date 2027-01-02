@@ -686,14 +686,28 @@ def lint_episode(
 
             # Check scaleRuler presence when a scaled character appears alongside another subject/prop
             subj_list = [s for s in (vs.get("subjects") or []) if isinstance(s, dict)]
+            present_ids_lower = {str(s.get("id", "")).strip().lower() for s in subj_list} | {
+                str(c).strip().lower() for c in ((zone_info or {}).get("bakedCast") or [])
+            }
+            rulers_lower = {str(k).strip().lower(): str(v) for k, v in char_scale_rulers.items()}
+            has_human_present = any("human" in rulers_lower.get(pid, "").lower() for pid in present_ids_lower)
             if len(subj_list) > 1 or (vs.get("activeProps") or []):
                 for subj in subj_list:
                     cid = str(subj.get("id", "")).strip()
+                    framing = str(subj.get("framing") or "").strip().lower()
+                    if framing in ("hand_only", "forearm_only") or bool(subj.get("omitBodyDescriptors")):
+                        continue
                     if cid in char_scale_rulers:
                         ruler = str(subj.get("scaleRulerOverride") or char_scale_rulers[cid]).strip()
                         if ruler and ruler.lower() not in (prompt or "").lower():
                             errors.append(
                                 f"Scene {num:02d} [SCALE-RULER]: character '{cid}' defines scaleRuler but it is missing from prompt"
+                            )
+                        # Warn when scaleRuler references an off-screen human body part with no human present
+                        if ruler and not has_human_present and re.search(r"\b(adult hand|human hand|adult palm)\b", ruler, re.IGNORECASE):
+                            warnings.append(
+                                f"Scene {num:02d} [SCALE-RULER-OFFSCREEN]: character '{cid}' scaleRuler '{ruler}' "
+                                "references an off-screen human hand; prefer a same-depth in-frame fixture ratio"
                             )
 
         # 4. Attachment Manifest & Baked Prop Hygiene

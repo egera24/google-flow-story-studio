@@ -250,11 +250,17 @@ def _hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def _compute_laplacian_variance(pil_img) -> float:
-    """Computes discrete 3x3 Laplacian variance on grayscale image (pure NumPy, no OpenCV required)."""
+def _compute_laplacian_variance(pil_img, ref_width: int = 1376) -> float:
+    """Computes resolution-normalized 3x3 Laplacian variance on grayscale image (pure NumPy, no OpenCV required)."""
     import numpy as np
+    from PIL import Image
 
-    gray = np.asarray(pil_img.convert("L"), dtype=np.float32)
+    im_gray = pil_img.convert("L")
+    w, h = im_gray.size
+    if w > 0 and h > 0 and ref_width > 0 and w != ref_width:
+        new_h = max(3, int(round(h * (ref_width / float(w)))))
+        im_gray = im_gray.resize((ref_width, new_h), Image.Resampling.LANCZOS)
+    gray = np.asarray(im_gray, dtype=np.float32)
     if gray.shape[0] < 3 or gray.shape[1] < 3:
         return 0.0
     lap = (
@@ -900,21 +906,31 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                 rp_num = (r_idx // roi_page_size) + 1
                 _render_multi_roi_detail_strip(r_chunk, qa_dir / f"_detail_crops_{ep_id}_p{rp_num}.jpg")
 
-        # Emit same-plate scale comparison sheet grouping scenes that share a wide/establishing cameraZone
+        # Emit same-plate scale comparison sheet(s) grouping scenes that share any statePlateId or cameraZone (>=2 scenes)
         zone_buckets: dict[str, list[tuple[str, Path]]] = {}
         for sc in scenes:
             s_num = int(sc["scene"])
             vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
-            z_name = str(vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
-            img_p = ep_dir / "images" / f"scene_{s_num:02d}.jpg"
-            if z_name and img_p.exists():
-                zone_buckets.setdefault(z_name, []).append((f"{z_name} S{s_num:02d}", img_p))
+            plate_key = str(vs.get("statePlateId") or vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
+            img_rel = sc.get("image") or f"episodes/{ep_id}/images/scene_{s_num:02d}.jpg"
+            img_p = project_dir / img_rel
+            if plate_key and img_p.exists():
+                zone_buckets.setdefault(plate_key, []).append((f"{plate_key} S{s_num:02d}", img_p))
         scale_items: list[tuple[str, Path]] = []
-        for z_name in sorted(zone_buckets.keys()):
-            if "wide" in z_name.lower() and len(zone_buckets[z_name]) >= 2:
-                scale_items.extend(zone_buckets[z_name])
+        for plate_key in sorted(zone_buckets.keys()):
+            if len(zone_buckets[plate_key]) >= 2:
+                scale_items.extend(zone_buckets[plate_key])
         if scale_items:
-            _render_labeled_sheet(scale_items[:12], qa_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360)
+            scale_page_size = 12
+            if len(scale_items) <= scale_page_size:
+                _render_labeled_sheet(scale_items, qa_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360)
+            else:
+                # Keep _scale_check_{ep_id}.jpg as page 1 for backwards compatibility + paginate overflow
+                for sp_idx in range(0, len(scale_items), scale_page_size):
+                    chunk = scale_items[sp_idx : sp_idx + scale_page_size]
+                    sp_num = (sp_idx // scale_page_size) + 1
+                    out_name = f"_scale_check_{ep_id}.jpg" if sp_num == 1 else f"_scale_check_{ep_id}_p{sp_num}.jpg"
+                    _render_labeled_sheet(chunk, qa_dir / out_name, cols=3, tile_w=640, tile_h=360)
 
     # Auto-emit dynamic story-agnostic expected facts schema (v2)
     schema_doc = build_expected_facts_schema(project_dir, ep_id, cfg, ep)

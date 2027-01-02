@@ -50,10 +50,20 @@ from flow_upload import (  # noqa: E402
     is_signed_in_url,
     launch_context,
     resolve_project_url,
+    trigger_upload_and_set_files,
+    wait_for_uploads,
 )
 
 IP_BLOCK_RE = re.compile(
-    r"(couldn['’]t generate|violat|policy|safety|guideline|unable to create|blocked|try a different prompt)",
+    r"(can['’]t generate|couldn['’]t generate|third-party content|content providers|violat|policy|safety|guideline|unable to create|blocked|try a different prompt)",
+    re.IGNORECASE,
+)
+USAGE_LIMIT_RE = re.compile(
+    r"(usage limit|quota|too many requests|try again later|upgrade for higher limits|rate limit)",
+    re.IGNORECASE,
+)
+FAILED_CARD_HEADER_RE = re.compile(
+    r"^\s*(?:warning\s+)?(failed|sikertelen|fehlgeschlagen|échec|error)\b",
     re.IGNORECASE,
 )
 CHALLENGE_RE = re.compile(
@@ -68,6 +78,114 @@ DOWNLOAD_RE = re.compile(
     r"(download|letölt|herunterladen|descargar|télécharger|scarica)",
     re.IGNORECASE,
 )
+
+
+def _normalize_project_label(text: str) -> str:
+    """Strips trailing ellipsis/punctuation so truncated Flow project labels match cleanly."""
+    cleaned = re.sub(r"(?:\u2026|\.{2,})\s*$", "", (text or "").strip())
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _project_label_matches(needle: str, candidate: str) -> bool:
+    """Matches full or ellipsis-truncated project names without greedy substring false positives."""
+    n = _normalize_project_label(needle)
+    c = _normalize_project_label(candidate)
+    if not n or not c:
+        return False
+    if n == c or n in c:
+        return True
+    # Handle UI-truncated candidates like "STORY | CRUMB-HOU…" matching "STORY | CRUMB-HOUSE | 00-LIB"
+    if len(c) >= 6 and n.startswith(c):
+        return True
+    return False
+
+
+def get_grid_image_srcs_ordered(page: Any) -> list[str]:
+    """Returns visible grid image URLs in DOM order (topmost/newest card first, deduplicated)."""
+    srcs = page.evaluate(
+        """() => {
+            const imgs = Array.from(document.querySelectorAll('img'));
+            const out = [];
+            const seen = new Set();
+            for (const img of imgs) {
+                const r = img.getBoundingClientRect();
+                const src = img.src || '';
+                if (r.width >= 48 && r.height >= 48 && src.length > 0 && !seen.has(src)) {
+                    seen.add(src);
+                    out.push(src);
+                }
+            }
+            return out;
+        }"""
+    )
+    return list(srcs or [])
+
+
+def _snapshot_failed_cards(page: Any) -> list[str]:
+    """Returns visible grid card text snippets whose header starts with 'Failed' (ignoring prompt text)."""
+    try:
+        cards = page.evaluate(
+            """() => {
+                const out = [];
+                const seen = new Set();
+                const els = document.querySelectorAll('div, article, section');
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 180 || r.height < 80 || r.y > 720) continue;
+                    const txt = (el.innerText || '').trim();
+                    if (!txt || txt.length > 600) continue;
+                    const firstLine = txt.split(/\\r?\\n/)[0].trim();
+                    if (/^(?:warning\\s+)?(failed|sikertelen|fehlgeschlagen|échec|error)\\b/i.test(firstLine)) {
+                        const key = txt.slice(0, 140);
+                        if (!seen.has(key)) {
+                            seen.add(key);
+                            out.push(txt);
+                        }
+                    }
+                }
+                return out;
+            }"""
+        )
+        return list(cards or [])
+    except Exception:
+        return []
+
+
+def _classify_error_text(text: str) -> tuple[str, str]:
+    """Classifies a Flow error card/alert into ('usage_limit'|'ip_blocked'|'ui_error', snippet)."""
+    snippet = re.sub(r"\s+", " ", (text or "").strip())[:200]
+    if USAGE_LIMIT_RE.search(snippet):
+        return "usage_limit", snippet
+    if IP_BLOCK_RE.search(snippet):
+        return "ip_blocked", snippet
+    return "ui_error", snippet
+
+
+def _cleanup_profile_chrome(profile_dir: Path) -> None:
+    """Terminates only orphaned Chrome processes bound to the exact Flow persistent profile_dir."""
+    import os
+    import subprocess
+
+    prof_str = str(profile_dir.resolve())
+    try:
+        if os.name == "nt":
+            ps = (
+                f"$p = '{prof_str.replace(chr(39), chr(39)*2)}'; "
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" "
+                "| Where-Object { $_.CommandLine -like ('*' + $p + '*') } "
+                "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+            )
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=10, check=False)
+        else:
+            subprocess.run(["pkill", "-f", f"--user-data-dir={prof_str}"], timeout=5, check=False)
+    except Exception:
+        pass
+
+
+def _is_target_closed_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    return "TargetClosedError" in name or "target page, context or browser has been closed" in msg
 
 
 def load_generation_manifest(project_dir: Path, ep_id: str) -> dict[str, Any]:
@@ -166,18 +284,125 @@ class FlowPageDriver:
         return None
 
     def clear_existing_attachments(self) -> None:
-        # Remove any leftover attachment chips inside the prompt composer
+        """Removes leftover attachment chips strictly inside the bottom prompt composer (never grid cards)."""
+        pbox = None
+        try:
+            pb = self.find_prompt_box()
+            if pb is not None:
+                pbox = pb.bounding_box()
+        except Exception:
+            pbox = None
+        min_y = max(680.0, (pbox["y"] - 80.0) if pbox else 680.0)
         chips = self.page.locator("button[aria-label*='Remove' i], button[aria-label*='Delete' i]")
-        for i in range(min(chips.count(), 6)):
+        for _ in range(min(chips.count(), 6)):
+            removed = False
             try:
-                btn = chips.nth(0)
-                if btn.is_visible():
+                cnt = chips.count()
+                for idx in range(cnt):
+                    btn = chips.nth(idx)
+                    if not btn.is_visible():
+                        continue
                     box = btn.bounding_box()
-                    if box and box["y"] > 450:
+                    if box and box["y"] >= min_y:
                         btn.click()
                         time.sleep(0.25)
+                        removed = True
+                        break
             except Exception:
                 break
+            if not removed:
+                break
+
+    def _find_settings_pill(self) -> Any:
+        """Locates the bottom composer settings pill (e.g. 'Nano Banana 3 ... x1')."""
+        btns = self.page.locator("button")
+        for i in range(btns.count()):
+            b = btns.nth(i)
+            try:
+                if not b.is_visible():
+                    continue
+                bb = b.bounding_box()
+                if not bb or bb["y"] < 680:
+                    continue
+                txt = (b.inner_text() or "").strip()
+                if re.search(r"(nano banana|imagen|veo|x[1-4])", txt, re.IGNORECASE):
+                    return b
+            except Exception:
+                continue
+        return None
+
+    def ensure_flow_settings(
+        self,
+        desired_model: str = "Nano Banana 3",
+        desired_outputs: str = "x1",
+        desired_thinking: str | None = None,
+    ) -> tuple[bool, str]:
+        """Verifies Image-only, x1 outputs, and desired model on Flow's composer pill once per session."""
+        pill = self._find_settings_pill()
+        if pill is None:
+            return False, "unknown"
+        cur_pill = re.sub(r"\s+", " ", (pill.inner_text() or "").strip())
+        already_model = desired_model.lower() in cur_pill.lower()
+        already_out = desired_outputs.lower() in cur_pill.lower()
+        if already_model and already_out and not desired_thinking:
+            return True, desired_model
+
+        try:
+            pill.click()
+            time.sleep(0.5)
+            # Ensure Image mode (not Video) if mode tabs are visible
+            img_tab = self.page.locator("button:has-text('Image'), [role='tab']:has-text('Image')").first
+            if img_tab.count() > 0 and img_tab.is_visible():
+                try:
+                    img_tab.click()
+                    time.sleep(0.25)
+                except Exception:
+                    pass
+
+            # Ensure desired outputs (e.g. x1)
+            out_btn = self.page.locator(f"button:text-is('{desired_outputs}')").first
+            if out_btn.count() > 0 and out_btn.is_visible():
+                try:
+                    out_btn.click()
+                    time.sleep(0.25)
+                except Exception:
+                    pass
+
+            # Ensure desired thinking level if specified (e.g. Low / Medium / High)
+            if desired_thinking:
+                th_btn = self.page.locator(f"button:text-is('{desired_thinking}')").first
+                if th_btn.count() > 0 and th_btn.is_visible():
+                    try:
+                        th_btn.click()
+                        time.sleep(0.25)
+                    except Exception:
+                        pass
+
+            # Select desired model if not already active
+            if not already_model:
+                # Try direct model option or model dropdown inside popover
+                opt = self.page.locator(f"button:has-text('{desired_model}'), [role='option']:has-text('{desired_model}'), [role='menuitem']:has-text('{desired_model}')").first
+                if opt.count() == 0 or not opt.is_visible():
+                    # Open inner model dropdown
+                    dd = self.page.locator("button:has-text('Nano Banana')").first
+                    if dd.count() > 0 and dd.is_visible():
+                        dd.click()
+                        time.sleep(0.4)
+                        opt = self.page.locator(f"button:has-text('{desired_model}'), [role='option']:has-text('{desired_model}'), [role='menuitem']:has-text('{desired_model}')").first
+                if opt.count() > 0 and opt.is_visible():
+                    opt.click()
+                    time.sleep(0.4)
+
+            self.page.keyboard.press("Escape")
+            time.sleep(0.3)
+            after_pill = re.sub(r"\s+", " ", (pill.inner_text() or "").strip())
+            return desired_model.lower() in after_pill.lower(), after_pill or cur_pill
+        except Exception:
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False, cur_pill
 
     def _find_picker_search_input(self) -> Any:
         for sel in (
@@ -217,27 +442,48 @@ class FlowPageDriver:
                     continue
             if scope_btn is None:
                 return False
-            cur_txt = (scope_btn.inner_text() or "").strip()
-            if target_project_hint and target_project_hint.lower() in cur_txt.lower():
+            before_txt = (scope_btn.inner_text() or "").strip()
+            if target_project_hint and _project_label_matches(target_project_hint, before_txt):
                 return True
             scope_btn.click()
             time.sleep(0.5)
-            # Only scan popup menu/listbox items (fast, <0.5s)
-            opts = self.page.locator("[role='menuitem'], [role='option']")
+            # Scan active popup containers only (handles Radix poppers, listboxes, menus, and buttons)
+            opts = self.page.locator(
+                "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], "
+                "[role='listbox'] button, [role='menu'] button, "
+                "[data-radix-popper-content-wrapper] [role='menuitem'], "
+                "[data-radix-popper-content-wrapper] [role='option'], "
+                "[data-radix-popper-content-wrapper] button"
+            )
             n = opts.count()
-            for needle in [target_project_hint, "00-LIB", "All projects", "All"]:
-                if not needle:
-                    continue
+            # Build ordered non-greedy needles (never bare "All")
+            needles: list[str] = []
+            if target_project_hint:
+                needles.append(target_project_hint)
+                parts = [p.strip() for p in target_project_hint.split("|") if p.strip()]
+                if len(parts) >= 2:
+                    needles.append(parts[-1])  # e.g. "00-LIB"
+                    needles.append(parts[1])   # e.g. "CRUMB-HOUSE"
+            for fb in ("00-LIB", "All projects"):
+                if fb not in needles:
+                    needles.append(fb)
+
+            for needle in needles:
                 for i in range(n):
                     o = opts.nth(i)
                     try:
                         if not o.is_visible():
                             continue
                         otxt = (o.inner_text() or "").strip()
-                        if needle.lower() in otxt.lower():
+                        if _project_label_matches(needle, otxt):
                             o.click()
-                            time.sleep(0.6)
-                            return True
+                            # Poll up to 2s to verify dropdown label actually changed
+                            for _ in range(8):
+                                time.sleep(0.25)
+                                after_txt = (scope_btn.inner_text() or "").strip()
+                                if after_txt != before_txt or _project_label_matches(needle, after_txt):
+                                    return True
+                            return False
                     except Exception:
                         continue
             self.page.keyboard.press("Escape")
@@ -332,8 +578,8 @@ class FlowPageDriver:
                 state = self._wait_picker_results(sbox, timeout_s=10.0)
 
                 if state == "empty":
-                    # Retry once after switching scope (handles state_plates or fallback to All)
-                    switched = self._switch_picker_project("All" if role != "state_plate" else library_project_hint)
+                    # Retry once after switching scope (handles state_plates or fallback to All projects)
+                    switched = self._switch_picker_project("All projects" if role != "state_plate" else library_project_hint)
                     if switched:
                         search_inp = self._find_picker_search_input() or search_inp
                         search_inp.fill("")
@@ -388,26 +634,41 @@ class FlowPageDriver:
         except Exception as exc:
             return False, f"SUBMIT_ERR: {exc}"
 
-    def wait_for_generation(self, before_srcs: set[str], timeout_s: float) -> tuple[str, str]:
-        """Polls Flow grid for a newly rendered HTTPS image or an IP/UI error card."""
+    def wait_for_generation(
+        self,
+        before_srcs: set[str],
+        timeout_s: float,
+        *,
+        before_failed_count: int = 0,
+    ) -> tuple[str, str]:
+        """Polls Flow grid in DOM order for a newly rendered HTTPS image or a Failed/IP/usage-limit card."""
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             time.sleep(1.5)
             try:
-                cur_srcs = get_grid_image_srcs(self.page)
-                new_https = [s for s in (cur_srcs - before_srcs) if s.startswith(("http://", "https://"))]
+                cur_ordered = get_grid_image_srcs_ordered(self.page)
+                new_https = [
+                    s for s in cur_ordered
+                    if s not in before_srcs and s.startswith(("http://", "https://"))
+                ]
                 if new_https:
                     time.sleep(1.5)
                     return "downloaded", new_https[0]
 
-                # Check for IP/policy block toast or card text
+                # Check for newly appeared in-grid 'Failed' cards (instant ~3s detection)
+                cur_failed = _snapshot_failed_cards(self.page)
+                if len(cur_failed) > before_failed_count:
+                    return _classify_error_text(cur_failed[0])
+
+                # Also check explicit alert/toast banners
                 alerts = self.page.locator("[role='alert'], [data-status='error'], .error")
                 for i in range(alerts.count()):
                     txt = (alerts.nth(i).inner_text() or "").strip()
-                    if txt and IP_BLOCK_RE.search(txt):
-                        return "ip_blocked", txt[:180]
-            except Exception:
-                pass
+                    if txt and (USAGE_LIMIT_RE.search(txt) or IP_BLOCK_RE.search(txt)):
+                        return _classify_error_text(txt)
+            except Exception as exc:
+                if _is_target_closed_error(exc):
+                    raise
         return "ui_error", f"TIMEOUT after {int(timeout_s)}s waiting for Flow image"
 
     def download_image(self, img_src: str, dest_path: Path, resolution: str) -> tuple[bool, str]:
@@ -435,6 +696,49 @@ class FlowPageDriver:
             return False, f"DOWNLOAD_ERR: {exc}"
 
 
+def _open_flow_session(
+    playwright_obj: Any,
+    profile_dir: Path,
+    prod_url: str,
+    *,
+    headless: bool,
+    channel: str | None,
+    diag_dir: Path,
+    pace_sec: float,
+    desired_model: str,
+    desired_outputs: str = "x1",
+    desired_thinking: str | None = None,
+) -> tuple[Any, Any, FlowPageDriver, str]:
+    """Launches Chrome persistent context, opens prod_url, and verifies session-start flowSettings."""
+    ctx = launch_context(playwright_obj, profile_dir, headless=headless, channel=channel)
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    driver = FlowPageDriver(page, ctx, diag_dir=diag_dir, pace_sec=pace_sec)
+    page.goto(prod_url, wait_until="domcontentloaded", timeout=60000)
+    try:
+        page.wait_for_selector("header, [role='banner']", timeout=25000)
+    except Exception:
+        pass
+    time.sleep(2.5)
+    _, active_model = driver.ensure_flow_settings(
+        desired_model=desired_model,
+        desired_outputs=desired_outputs,
+        desired_thinking=desired_thinking,
+    )
+    return ctx, page, driver, active_model
+
+
+def _stage_lossless_edit_png(source_path: Path, qa_dir: Path, scene_num: int) -> Path:
+    """Stages any edit source as a unique timestamped lossless PNG so Flow picker never collides."""
+    from PIL import Image
+
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    staged = qa_dir / f"_edit_s{scene_num:02d}_{ts}.png"
+    with Image.open(source_path) as im:
+        im.convert("RGB").save(staged, format="PNG")
+    return staged
+
+
 def run_batch(
     project_dir: Path,
     ep_id: str,
@@ -450,6 +754,8 @@ def run_batch(
     timeout_s: float = 120.0,
     pace_sec: float = 2.5,
     trigger: str = "initial",
+    model_override: str | None = None,
+    fallback_model: str | None = None,
 ) -> dict[str, Any]:
     manifest = load_generation_manifest(project_dir, ep_id)
     targets = select_target_scenes(
@@ -462,6 +768,11 @@ def run_batch(
     prod_url = str(manifest.get("productionProjectUrl") or "").strip() or resolve_project_url(
         None, str(project_dir), "production"
     )
+    cfg_doc = json.loads((project_dir / "story_config.json").read_text(encoding="utf-8-sig")) if (project_dir / "story_config.json").exists() else {}
+    flow_cfg = manifest.get("flowSettings") or cfg_doc.get("flowSettings") or {}
+    desired_model = str(model_override or flow_cfg.get("model") or "Nano Banana 3").strip()
+    desired_outputs = f"x{int(flow_cfg.get('outputs') or 1)}"
+    lib_title = str((((cfg_doc.get("flowWorkspace") or {}).get("libraryProject") or {}).get("title")) or "00-LIB")
 
     results_path = project_dir / "episodes" / ep_id / "_qa" / "generation_results.json"
     diag_dir = project_dir / "episodes" / ep_id / "_qa" / "_flow_diag"
@@ -472,9 +783,12 @@ def run_batch(
             "episode": ep_id,
             "dryRun": dry_run,
             "productionProjectUrl": prod_url,
+            "desiredModel": desired_model,
+            "fallbackModel": fallback_model,
             "selectedScenes": [int(t["scene"]) for t in targets],
             "downloaded": [],
             "ipBlocked": [],
+            "usageLimited": [],
             "escalated": [],
             "results": [],
         }
@@ -485,21 +799,27 @@ def run_batch(
     sync_playwright = ensure_playwright_installed()
     downloaded: list[int] = []
     ip_blocked: list[int] = []
+    usage_limited: list[int] = []
     escalated: list[dict[str, Any]] = []
     per_scene: list[dict[str, Any]] = []
+    current_model = desired_model
+    stepped_to_low = False
+    restarts_used = 0
+    max_restarts = 2
 
     with sync_playwright() as p:
-        ctx = launch_context(p, profile_dir, headless=headless, channel=channel)
+        ctx, page, driver, active_model = _open_flow_session(
+            p,
+            profile_dir,
+            prod_url,
+            headless=headless,
+            channel=channel,
+            diag_dir=diag_dir,
+            pace_sec=pace_sec,
+            desired_model=current_model,
+            desired_outputs=desired_outputs,
+        )
         try:
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            driver = FlowPageDriver(page, ctx, diag_dir=diag_dir, pace_sec=pace_sec)
-            page.goto(prod_url, wait_until="domcontentloaded", timeout=60000)
-            try:
-                page.wait_for_selector("header, [role='banner']", timeout=25000)
-            except Exception:
-                pass
-            time.sleep(2.5)
-
             healthy, reason = driver.check_page_health()
             if not healthy:
                 shot = driver.save_diagnostic("fatal_auth_or_challenge")
@@ -512,9 +832,11 @@ def run_batch(
                     "fatalError": reason,
                     "screenshot": shot,
                     "productionProjectUrl": prod_url,
+                    "activeModel": active_model,
                     "selectedScenes": [int(t["scene"]) for t in targets],
                     "downloaded": [],
                     "ipBlocked": [],
+                    "usageLimited": [],
                     "escalated": escalated,
                     "results": [],
                 }
@@ -532,7 +854,6 @@ def run_batch(
                 att_names = [str(a.get("flowName") or a.get("id") or "") for a in (item.get("attachmentManifest") or [])]
                 prompt_hash = str(item.get("promptCompiledHash") or "")
 
-                # Complex two-stage composites escalate cleanly unless handled explicitly
                 if route == "two_stage_composite":
                     escalated.append({
                         "scene": snum,
@@ -545,35 +866,62 @@ def run_batch(
                 scene_done = False
                 for retry_idx in range(max_retries + 1):
                     attempt_num = next_attempt_number(project_dir, ep_id, snum)
-                    healthy, reason = driver.check_page_health()
-                    if not healthy:
-                        shot = driver.save_diagnostic(f"scene_{snum:02d}_blocked")
-                        escalated.append({"scene": snum, "reason": reason, "screenshot": shot})
-                        per_scene.append({"scene": snum, "status": "escalated", "reason": reason})
-                        scene_done = True
-                        break
+                    try:
+                        healthy, reason = driver.check_page_health()
+                        if not healthy:
+                            shot = driver.save_diagnostic(f"scene_{snum:02d}_blocked")
+                            escalated.append({"scene": snum, "reason": reason, "screenshot": shot})
+                            per_scene.append({"scene": snum, "status": "escalated", "reason": reason})
+                            scene_done = True
+                            break
 
-                    driver.clear_existing_attachments()
-                    cfg_doc = json.loads((project_dir / "story_config.json").read_text(encoding="utf-8-sig")) if (project_dir / "story_config.json").exists() else {}
-                    lib_title = str((((cfg_doc.get("flowWorkspace") or {}).get("libraryProject") or {}).get("title")) or "00-LIB")
-                    ok_att, att_msg = driver.attach_references(item.get("attachmentManifest") or [], library_project_hint=lib_title)
-                    if not ok_att:
-                        shot = driver.save_diagnostic(f"scene_{snum:02d}_attach_err")
-                        escalated.append({"scene": snum, "reason": att_msg, "screenshot": shot})
-                        per_scene.append({"scene": snum, "status": "escalated", "reason": att_msg})
-                        scene_done = True
-                        break
+                        driver.clear_existing_attachments()
+                        ok_att, att_msg = driver.attach_references(item.get("attachmentManifest") or [], library_project_hint=lib_title)
+                        if not ok_att:
+                            shot = driver.save_diagnostic(f"scene_{snum:02d}_attach_err")
+                            escalated.append({"scene": snum, "reason": att_msg, "screenshot": shot})
+                            per_scene.append({"scene": snum, "status": "escalated", "reason": att_msg})
+                            scene_done = True
+                            break
 
-                    before_srcs = get_grid_image_srcs(page)
-                    ok_sub, sub_msg = driver.submit_prompt(str(item.get("prompt") or ""))
-                    if not ok_sub:
-                        shot = driver.save_diagnostic(f"scene_{snum:02d}_submit_err")
-                        escalated.append({"scene": snum, "reason": sub_msg, "screenshot": shot})
-                        per_scene.append({"scene": snum, "status": "escalated", "reason": sub_msg})
-                        scene_done = True
-                        break
+                        before_srcs = get_grid_image_srcs(page)
+                        before_failed = len(_snapshot_failed_cards(page))
+                        ok_sub, sub_msg = driver.submit_prompt(str(item.get("prompt") or ""))
+                        if not ok_sub:
+                            shot = driver.save_diagnostic(f"scene_{snum:02d}_submit_err")
+                            escalated.append({"scene": snum, "reason": sub_msg, "screenshot": shot})
+                            per_scene.append({"scene": snum, "status": "escalated", "reason": sub_msg})
+                            scene_done = True
+                            break
 
-                    outcome, detail = driver.wait_for_generation(before_srcs, timeout_s=timeout_s)
+                        outcome, detail = driver.wait_for_generation(
+                            before_srcs,
+                            timeout_s=timeout_s,
+                            before_failed_count=before_failed,
+                        )
+                    except Exception as exc:
+                        if _is_target_closed_error(exc) and restarts_used < max_restarts:
+                            restarts_used += 1
+                            try:
+                                ctx.close()
+                            except Exception:
+                                pass
+                            _cleanup_profile_chrome(profile_dir)
+                            time.sleep(1.5)
+                            ctx, page, driver, active_model = _open_flow_session(
+                                p,
+                                profile_dir,
+                                prod_url,
+                                headless=headless,
+                                channel=channel,
+                                diag_dir=diag_dir,
+                                pace_sec=pace_sec,
+                                desired_model=current_model,
+                                desired_outputs=desired_outputs,
+                            )
+                            continue
+                        raise
+
                     if outcome == "downloaded":
                         archived_rel = ""
                         if dest.exists():
@@ -603,15 +951,20 @@ def run_batch(
                                 kept_as_best=(attempt_num == 1),
                                 archived_path=archived_rel,
                                 trigger=trigger if retry_idx == 0 else "ip_retry",
-                                notes=f"flow_generate.py {dl_msg}",
+                                notes=f"flow_generate.py {dl_msg} (model={active_model})",
                             )
                             downloaded.append(snum)
-                            per_scene.append({"scene": snum, "status": "downloaded", "outputPath": str(dest), "attempt": attempt_num})
+                            per_scene.append({"scene": snum, "status": "downloaded", "outputPath": str(dest), "attempt": attempt_num, "model": active_model})
                             scene_done = True
                             break
                         outcome, detail = "ui_error", dl_msg
 
-                    # Log failed attempt (ip_blocked or ui_error)
+                    # Log failed attempt (ip_blocked, usage_limit, or ui_error)
+                    logged_outcome = "ip_blocked" if outcome == "ip_blocked" else "ui_error"
+                    defect_code = (
+                        "IP_BLOCK" if outcome == "ip_blocked"
+                        else ("USAGE_LIMIT" if outcome == "usage_limit" else "UI_ERROR")
+                    )
                     append_attempt(
                         project_dir,
                         ep_id,
@@ -621,17 +974,42 @@ def run_batch(
                         resolution=res,
                         attachments=att_names,
                         prompt_hash=prompt_hash,
-                        outcome=outcome,
-                        defect_codes=["IP_BLOCK"] if outcome == "ip_blocked" else ["UI_ERROR"],
+                        outcome=logged_outcome,
+                        defect_codes=[defect_code],
                         trigger=trigger if retry_idx == 0 else "ip_retry",
-                        notes=detail,
+                        notes=f"{detail} (model={active_model})",
                     )
                     if outcome == "ip_blocked":
-                        # Do not blindly loop IP blocks — record & escalate for routing decision
                         ip_blocked.append(snum)
                         shot = driver.save_diagnostic(f"scene_{snum:02d}_ip_block")
                         escalated.append({"scene": snum, "reason": f"IP_BLOCK: {detail}", "screenshot": shot})
                         per_scene.append({"scene": snum, "status": "ip_blocked", "reason": detail})
+                        scene_done = True
+                        break
+
+                    if outcome == "usage_limit":
+                        if fallback_model:
+                            if not stepped_to_low and current_model.lower() == "nano banana 3":
+                                stepped_to_low = True
+                                _, active_model = driver.ensure_flow_settings(
+                                    desired_model=current_model,
+                                    desired_outputs=desired_outputs,
+                                    desired_thinking="Low",
+                                )
+                                time.sleep(pace_sec)
+                                continue
+                            if current_model.lower() != fallback_model.lower():
+                                current_model = fallback_model
+                                _, active_model = driver.ensure_flow_settings(
+                                    desired_model=current_model,
+                                    desired_outputs=desired_outputs,
+                                )
+                                time.sleep(pace_sec)
+                                continue
+                        usage_limited.append(snum)
+                        shot = driver.save_diagnostic(f"scene_{snum:02d}_usage_limit")
+                        escalated.append({"scene": snum, "reason": f"USAGE_LIMIT: {detail}", "screenshot": shot})
+                        per_scene.append({"scene": snum, "status": "usage_limit", "reason": detail})
                         scene_done = True
                         break
 
@@ -644,7 +1022,10 @@ def run_batch(
 
                 time.sleep(pace_sec)
         finally:
-            ctx.close()
+            try:
+                ctx.close()
+            except Exception:
+                pass
 
     summary = {
         "schemaVersion": 1,
@@ -652,9 +1033,11 @@ def run_batch(
         "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "dryRun": False,
         "productionProjectUrl": prod_url,
+        "activeModel": active_model,
         "selectedScenes": [int(t["scene"]) for t in targets],
         "downloaded": downloaded,
         "ipBlocked": ip_blocked,
+        "usageLimited": usage_limited,
         "escalated": escalated,
         "results": per_scene,
     }
@@ -663,14 +1046,280 @@ def run_batch(
     return summary
 
 
+def run_local_edit(
+    project_dir: Path,
+    ep_id: str,
+    scene_num: int,
+    source_path: Path,
+    prompt_text: str,
+    *,
+    refs: list[str] | None = None,
+    resolution: str = "1k",
+    dry_run: bool = False,
+    headless: bool = True,
+    profile_dir: Path = DEFAULT_PROFILE_DIR,
+    channel: str | None = None,
+    max_retries: int = 1,
+    timeout_s: float = 120.0,
+    pace_sec: float = 2.5,
+    trigger: str = "auto_qc",
+    model_override: str | None = None,
+    fallback_model: str | None = None,
+) -> dict[str, Any]:
+    """Runs a 0-LLM-token single-turn local edit in Google Flow using in-session upload (no profile lock)."""
+    ep_dir = project_dir / "episodes" / ep_id
+    qa_dir = ep_dir / "_qa"
+    diag_dir = qa_dir / "_flow_diag"
+    dest = ep_dir / "images" / f"scene_{scene_num:02d}.jpg"
+    cfg_doc = json.loads((project_dir / "story_config.json").read_text(encoding="utf-8-sig")) if (project_dir / "story_config.json").exists() else {}
+    flow_cfg = cfg_doc.get("flowSettings") or {}
+    desired_model = str(model_override or flow_cfg.get("model") or "Nano Banana 3").strip()
+    desired_outputs = f"x{int(flow_cfg.get('outputs') or 1)}"
+    lib_title = str((((cfg_doc.get("flowWorkspace") or {}).get("libraryProject") or {}).get("title")) or "00-LIB")
+    prod_title = str((((cfg_doc.get("flowWorkspace") or {}).get("productionProject") or {}).get("title")) or "")
+    prod_url = resolve_project_url(None, str(project_dir), "production")
+
+    # Enforce 1-edit chain cap warning via flow_telemetry
+    prior_1k_edits = sum(
+        1 for _, r in load_generation_records(project_dir, ep_id)
+        if int(r.get("scene", -1)) == scene_num
+        and r.get("action") == "flow_local_edit"
+        and r.get("outcome") == "downloaded"
+        and str(r.get("resolution", "1k")).lower() == "1k"
+    )
+    chain_warning = None
+    if prior_1k_edits >= 1 and resolution.lower() == "1k" and source_path.resolve() == dest.resolve():
+        chain_warning = (
+            f"Scene {scene_num:02d} already has {prior_1k_edits} 1K flow_local_edit(s); "
+            "branch from a clean root image in _trash/ or _qa/ to prevent VAE drift."
+        )
+
+    staged_png = _stage_lossless_edit_png(source_path, qa_dir, scene_num)
+    staged_stem = staged_png.stem
+    ref_list = [r.strip() for r in (refs or []) if r.strip()]
+
+    if dry_run:
+        return {
+            "schemaVersion": 1,
+            "mode": "local_edit",
+            "episode": ep_id,
+            "scene": scene_num,
+            "dryRun": True,
+            "stagedPng": str(staged_png),
+            "refs": ref_list,
+            "desiredModel": desired_model,
+            "fallbackModel": fallback_model,
+            "chainWarning": chain_warning,
+            "downloaded": [],
+            "ipBlocked": [],
+            "escalated": [],
+            "selectedScenes": [scene_num],
+        }
+
+    sync_playwright = ensure_playwright_installed()
+    current_model = desired_model
+    stepped_to_low = False
+    downloaded: list[int] = []
+    ip_blocked: list[int] = []
+    escalated: list[dict[str, Any]] = []
+
+    with sync_playwright() as p:
+        ctx, page, driver, active_model = _open_flow_session(
+            p,
+            profile_dir,
+            prod_url,
+            headless=headless,
+            channel=channel,
+            diag_dir=diag_dir,
+            pace_sec=pace_sec,
+            desired_model=current_model,
+            desired_outputs=desired_outputs,
+        )
+        try:
+            healthy, reason = driver.check_page_health()
+            if not healthy:
+                shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_auth")
+                return {
+                    "schemaVersion": 1,
+                    "mode": "local_edit",
+                    "episode": ep_id,
+                    "scene": scene_num,
+                    "dryRun": False,
+                    "fatalError": reason,
+                    "screenshot": shot,
+                    "selectedScenes": [scene_num],
+                    "downloaded": [],
+                    "ipBlocked": [],
+                    "escalated": [{"scene": scene_num, "reason": reason, "screenshot": shot}],
+                }
+
+            # In-session lossless PNG upload on active page (avoids Chrome profile lock!)
+            before_up = get_grid_image_srcs(page)
+            upload_hits: list[str] = []
+            trigger_upload_and_set_files(page, [str(staged_png)])
+            up_res = wait_for_uploads(page, before_up, expected_new=1, timeout_s=45.0, upload_responses=upload_hits)
+            if not up_res.get("completed"):
+                shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_upload_err")
+                return {
+                    "schemaVersion": 1,
+                    "mode": "local_edit",
+                    "episode": ep_id,
+                    "scene": scene_num,
+                    "dryRun": False,
+                    "selectedScenes": [scene_num],
+                    "downloaded": [],
+                    "ipBlocked": [],
+                    "escalated": [{"scene": scene_num, "reason": "UPLOAD_TIMEOUT", "screenshot": shot}],
+                }
+
+            # Build attachment manifest: staged PNG (from production project) + optional refs (from 00-LIB)
+            att_manifest: list[dict[str, Any]] = [
+                {"role": "state_plate", "id": staged_stem, "flowName": staged_stem},
+                *[{"role": "character_identity", "id": r, "flowName": r} for r in ref_list],
+            ]
+            att_names = [staged_png.name, *ref_list]
+
+            for retry_idx in range(max_retries + 1):
+                attempt_num = next_attempt_number(project_dir, ep_id, scene_num)
+                driver.clear_existing_attachments()
+                # Attach uploaded PNG first (searching current production project / All projects)
+                ok_att, att_msg = driver.attach_references(
+                    att_manifest,
+                    library_project_hint=lib_title,
+                )
+                if not ok_att and prod_title:
+                    # Fallback: try switching explicitly to production project for uploaded PNG
+                    ok_att, att_msg = driver.attach_references(att_manifest, library_project_hint=prod_title)
+                if not ok_att:
+                    shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_attach_err")
+                    escalated.append({"scene": scene_num, "reason": att_msg, "screenshot": shot})
+                    break
+
+                before_srcs = get_grid_image_srcs(page)
+                before_failed = len(_snapshot_failed_cards(page))
+                ok_sub, sub_msg = driver.submit_prompt(prompt_text)
+                if not ok_sub:
+                    shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_submit_err")
+                    escalated.append({"scene": scene_num, "reason": sub_msg, "screenshot": shot})
+                    break
+
+                outcome, detail = driver.wait_for_generation(
+                    before_srcs,
+                    timeout_s=timeout_s,
+                    before_failed_count=before_failed,
+                )
+                if outcome == "downloaded":
+                    archived_rel = ""
+                    if dest.exists():
+                        st = stash_image(
+                            project_dir,
+                            dest,
+                            episode=ep_id,
+                            scene=scene_num,
+                            action="flow_local_edit",
+                            resolution=resolution,
+                            attempt=attempt_num,
+                            reason="local_edit_overwrite",
+                        )
+                        archived_rel = str(st.get("archived_path") or "")
+                    ok_dl, dl_msg = driver.download_image(detail, dest, resolution)
+                    if ok_dl:
+                        append_attempt(
+                            project_dir,
+                            ep_id,
+                            scene=scene_num,
+                            attempt=attempt_num,
+                            action="flow_local_edit",
+                            resolution=resolution,
+                            attachments=att_names,
+                            outcome="downloaded",
+                            kept_as_best=True,
+                            archived_path=archived_rel,
+                            trigger=trigger,
+                            notes=f"flow_generate.py --edit {dl_msg} (model={active_model})",
+                        )
+                        downloaded.append(scene_num)
+                        break
+                    outcome, detail = "ui_error", dl_msg
+
+                logged_outcome = "ip_blocked" if outcome == "ip_blocked" else "ui_error"
+                defect_code = (
+                    "IP_BLOCK" if outcome == "ip_blocked"
+                    else ("USAGE_LIMIT" if outcome == "usage_limit" else "UI_ERROR")
+                )
+                append_attempt(
+                    project_dir,
+                    ep_id,
+                    scene=scene_num,
+                    attempt=attempt_num,
+                    action="flow_local_edit",
+                    resolution=resolution,
+                    attachments=att_names,
+                    outcome=logged_outcome,
+                    defect_codes=[defect_code],
+                    trigger=trigger,
+                    notes=f"{detail} (model={active_model})",
+                )
+                if outcome == "usage_limit" and fallback_model:
+                    if not stepped_to_low and current_model.lower() == "nano banana 3":
+                        stepped_to_low = True
+                        _, active_model = driver.ensure_flow_settings(
+                            desired_model=current_model,
+                            desired_outputs=desired_outputs,
+                            desired_thinking="Low",
+                        )
+                        time.sleep(pace_sec)
+                        continue
+                    if current_model.lower() != fallback_model.lower():
+                        current_model = fallback_model
+                        _, active_model = driver.ensure_flow_settings(
+                            desired_model=current_model,
+                            desired_outputs=desired_outputs,
+                        )
+                        time.sleep(pace_sec)
+                        continue
+                if outcome == "ip_blocked":
+                    ip_blocked.append(scene_num)
+                shot = driver.save_diagnostic(f"edit_s{scene_num:02d}_{outcome}")
+                escalated.append({"scene": scene_num, "reason": f"{defect_code}: {detail}", "screenshot": shot})
+                break
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+    return {
+        "schemaVersion": 1,
+        "mode": "local_edit",
+        "episode": ep_id,
+        "scene": scene_num,
+        "dryRun": False,
+        "stagedPng": str(staged_png),
+        "activeModel": active_model,
+        "chainWarning": chain_warning,
+        "selectedScenes": [scene_num],
+        "downloaded": downloaded,
+        "ipBlocked": ip_blocked,
+        "escalated": escalated,
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Deterministic Playwright batch generator for Google Flow (0 LLM tokens)")
+    parser = argparse.ArgumentParser(description="Deterministic Playwright batch generator & local editor for Google Flow (0 LLM tokens)")
     parser.add_argument("project_dir", help="Project directory containing story_config.json")
     parser.add_argument("episode", help="Episode ID, e.g. ep03")
     parser.add_argument("--scenes", default=None, help="Comma-separated scene numbers (e.g. 7,13,15)")
     parser.add_argument("--missing", action="store_true", help="Only generate scenes whose output image does not exist yet")
     parser.add_argument("--pilot", action="store_true", help="Generate 3 representative pilot scenes")
-    parser.add_argument("--dry-run", action="store_true", help="Write plan to generation_results.json without launching Chrome")
+    parser.add_argument("--edit", type=int, default=None, help="Single-turn local edit mode for a scene number (0 LLM tokens)")
+    parser.add_argument("--source", default=None, help="Source image path for --edit (defaults to episodes/<ep>/images/scene_<NN>.jpg)")
+    parser.add_argument("--refs", default=None, help="Comma-separated Flow reference names for --edit (e.g. 'Steve_v2,PLATE_...')")
+    parser.add_argument("--prompt", default=None, help="Edit instruction prompt for --edit")
+    parser.add_argument("--resolution", choices=["1k", "2k"], default="1k", help="Target download resolution for --edit")
+    parser.add_argument("--model", default=None, help="Override Flow model (defaults to story_config.json flowSettings.model)")
+    parser.add_argument("--fallback-model", default=None, help="Opt-in fallback model ONLY on confirmed usage_limit (e.g. 'Nano Banana 2.1')")
+    parser.add_argument("--dry-run", action="store_true", help="Write plan without launching Chrome")
     parser.add_argument("--headed", action="store_true", help="Show Chrome window instead of headless mode")
     parser.add_argument("--profile-dir", default=str(DEFAULT_PROFILE_DIR))
     parser.add_argument("--channel", default=None)
@@ -680,27 +1329,59 @@ def main() -> None:
     parser.add_argument("--trigger", default="initial")
     args = parser.parse_args()
 
-    res = run_batch(
-        Path(args.project_dir).resolve(),
-        args.episode,
-        scenes_arg=args.scenes,
-        missing_only=args.missing,
-        pilot=args.pilot,
-        dry_run=args.dry_run,
-        headless=not args.headed,
-        profile_dir=Path(args.profile_dir).expanduser().resolve(),
-        channel=args.channel,
-        max_retries=args.max_retries,
-        timeout_s=args.timeout,
-        pace_sec=args.pace_sec,
-        trigger=args.trigger,
-    )
+    proj = Path(args.project_dir).resolve()
+    prof = Path(args.profile_dir).expanduser().resolve()
+
+    if args.edit is not None:
+        if not args.prompt:
+            parser.error("--edit requires --prompt")
+        src = Path(args.source).resolve() if args.source else (proj / "episodes" / args.episode / "images" / f"scene_{args.edit:02d}.jpg")
+        refs_list = [r.strip() for r in (args.refs or "").split(",") if r.strip()]
+        res = run_local_edit(
+            proj,
+            args.episode,
+            args.edit,
+            src,
+            args.prompt,
+            refs=refs_list,
+            resolution=args.resolution,
+            dry_run=args.dry_run,
+            headless=not args.headed,
+            profile_dir=prof,
+            channel=args.channel,
+            max_retries=min(args.max_retries, 1),
+            timeout_s=args.timeout,
+            pace_sec=args.pace_sec,
+            trigger=args.trigger if args.trigger != "initial" else "auto_qc",
+            model_override=args.model,
+            fallback_model=args.fallback_model,
+        )
+        if res.get("chainWarning"):
+            print(f"[FLOW-EDIT WARN] {res['chainWarning']}", file=sys.stderr)
+    else:
+        res = run_batch(
+            proj,
+            args.episode,
+            scenes_arg=args.scenes,
+            missing_only=args.missing,
+            pilot=args.pilot,
+            dry_run=args.dry_run,
+            headless=not args.headed,
+            profile_dir=prof,
+            channel=args.channel,
+            max_retries=args.max_retries,
+            timeout_s=args.timeout,
+            pace_sec=args.pace_sec,
+            trigger=args.trigger,
+            model_override=args.model,
+            fallback_model=args.fallback_model,
+        )
     print(
         f"[FLOW-GEN] {args.episode}: selected={len(res['selectedScenes'])} "
         f"downloaded={len(res['downloaded'])} ip_blocked={len(res['ipBlocked'])} "
         f"escalated={len(res['escalated'])} dry_run={res['dryRun']}"
     )
-    sys.exit(0 if not res.get("fatalError") else 2)
+    sys.exit(0 if not res.get("fatalError") and not res.get("escalated") else 2)
 
 
 if __name__ == "__main__":
