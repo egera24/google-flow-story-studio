@@ -37,4 +37,8 @@ After rendering finishes:
    ```
    Verifies `1920×1080`, `yuv420p`, `bt709`, `30 fps`, `48 kHz` stereo AAC, integrated loudness ≈ `-14.0 LUFS` (`<= -0.2 dBTP`), zero unexpected black dropouts, zero `vidstabdetect` motion shake/jitter, and clean `.srt` captions.
 2. Invoke **`media-qa-reviewer` (Gate 3B — Mode B)** using a cross-model critic from `qualityControl.criticModelPreference` (never `inherit`) to watch and listen to the **entire** exported `.mp4` via `read_file` (`VideoOptions` with explicit `StartTime: 0, EndTime: <duration_ms>` at `FPS: 1` for videos `<= 10 min` or `FPS: 0.5` if longer, plus an `8 FPS` 5-second motion spot-check) and confirm A/V sync, mix balance, and smooth motion.
-3. Report the verified clickable `.mp4` and `.srt` paths to the user.
+3. Run ledger-safe episode housekeeping (optional `--mode clean-qa` to prune regenerable `_qa/` caches once `video_qa` passes):
+   ```powershell
+   "<plugin_dir>/.venv/Scripts/python.exe" "<plugin_dir>/scripts/housekeep_episode.py" "<project_dir>" epXX --mode organize
+   ```
+4. Report the verified clickable `.mp4` and `.srt` paths to the user.

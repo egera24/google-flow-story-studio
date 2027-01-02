@@ -828,12 +828,14 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
                     f"mood '{mood_key}' median ({med_bpp:.2f}) — smeared/low-detail render"
                 )
 
-    # Render split high-res anchor sheets (1024x576), contact sheets, and per-zone multi-ROI detail crops
+    # Render split high-res anchor sheets (1024x576), contact sheets, and per-zone multi-ROI detail crops into _qa/
     ep_dir = project_dir / "episodes" / ep_id
+    qa_dir = ep_dir / "_qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
     if cast_items:
         _render_labeled_sheet(
             [(lbl, p) for lbl, p, _ in cast_items],
-            ep_dir / "_anchors_cast.jpg",
+            qa_dir / "_anchors_cast.jpg",
             cols=2,
             tile_w=1024,
             tile_h=576,
@@ -841,7 +843,7 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
     if set_items:
         _render_labeled_sheet(
             set_items,
-            ep_dir / "_anchors_sets.jpg",
+            qa_dir / "_anchors_sets.jpg",
             cols=2,
             tile_w=1024,
             tile_h=576,
@@ -852,22 +854,19 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             chunk = scene_sheet_items[page_idx : page_idx + page_size]
             p_num = (page_idx // page_size) + 1
             if len(scene_sheet_items) <= page_size:
-                _render_labeled_sheet(chunk, ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
+                _render_labeled_sheet(chunk, qa_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
             else:
-                _render_labeled_sheet(chunk, ep_dir / f"_contact_sheet_{ep_id}_p{p_num}.jpg", cols=4, tile_w=640, tile_h=360)
-        if len(scene_sheet_items) > page_size:
-            _render_labeled_sheet(scene_sheet_items[:page_size], ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
+                _render_labeled_sheet(chunk, qa_dir / f"_contact_sheet_{ep_id}_p{p_num}.jpg", cols=4, tile_w=640, tile_h=360)
 
         # Paginate detail crops (max 12 ROI tiles per sheet) so small faces never shrink to thumbnails
         roi_page_size = 12
         if len(roi_crop_items) <= roi_page_size:
-            _render_multi_roi_detail_strip(roi_crop_items, ep_dir / f"_detail_crops_{ep_id}.jpg")
+            _render_multi_roi_detail_strip(roi_crop_items, qa_dir / f"_detail_crops_{ep_id}.jpg")
         else:
             for r_idx in range(0, len(roi_crop_items), roi_page_size):
                 r_chunk = roi_crop_items[r_idx : r_idx + roi_page_size]
                 rp_num = (r_idx // roi_page_size) + 1
-                _render_multi_roi_detail_strip(r_chunk, ep_dir / f"_detail_crops_{ep_id}_p{rp_num}.jpg")
-            _render_multi_roi_detail_strip(roi_crop_items[:roi_page_size], ep_dir / f"_detail_crops_{ep_id}.jpg")
+                _render_multi_roi_detail_strip(r_chunk, qa_dir / f"_detail_crops_{ep_id}_p{rp_num}.jpg")
 
         # Emit same-plate scale comparison sheet grouping scenes that share a wide/establishing cameraZone
         zone_buckets: dict[str, list[tuple[str, Path]]] = {}
@@ -883,11 +882,11 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
             if "wide" in z_name.lower() and len(zone_buckets[z_name]) >= 2:
                 scale_items.extend(zone_buckets[z_name])
         if scale_items:
-            _render_labeled_sheet(scale_items[:12], ep_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360)
+            _render_labeled_sheet(scale_items[:12], qa_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360)
 
     # Auto-emit dynamic story-agnostic expected facts schema (v2)
     schema_doc = build_expected_facts_schema(project_dir, ep_id, cfg, ep)
-    schema_path = ep_dir / f"_expected_facts_schema_{ep_id}.json"
+    schema_path = qa_dir / f"_expected_facts_schema_{ep_id}.json"
     schema_path.parent.mkdir(parents=True, exist_ok=True)
     schema_path.write_text(json.dumps(schema_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -955,7 +954,9 @@ def qa_verify_facts(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]
     cfg_path = project_dir / "story_config.json"
     facts_path = ep_dir / "visual_facts.json"
     align_path = ep_dir / "alignment_facts.json"
-    schema_path = ep_dir / f"_expected_facts_schema_{ep_id}.json"
+    schema_path = ep_dir / "_qa" / f"_expected_facts_schema_{ep_id}.json"
+    if not schema_path.exists():
+        schema_path = ep_dir / f"_expected_facts_schema_{ep_id}.json"
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -1124,9 +1125,10 @@ def _build_audio_preview(
     if not scene_entries:
         return None, None, None
 
-    audio_dir = project_dir / "episodes" / ep_id / "audio"
-    preview_mp3 = audio_dir / "_qa_preview.mp3"
-    preview_map = audio_dir / "_qa_preview_map.json"
+    qa_dir = project_dir / "episodes" / ep_id / "_qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    preview_mp3 = qa_dir / "_qa_preview.mp3"
+    preview_map = qa_dir / "_qa_preview_map.json"
     sep_dur = 0.58
 
     with tempfile.TemporaryDirectory(prefix="qa_audio_prev_") as tmp_str:

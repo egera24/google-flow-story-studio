@@ -42,6 +42,9 @@ def scaffold_project(
         ep_dir = target_dir / "episodes" / f"ep{i:02d}"
         (ep_dir / "images").mkdir(parents=True, exist_ok=True)
         (ep_dir / "audio").mkdir(parents=True, exist_ok=True)
+        (ep_dir / "plates").mkdir(parents=True, exist_ok=True)
+        (ep_dir / "_wide_2k_sources").mkdir(parents=True, exist_ok=True)
+        (ep_dir / "_qa").mkdir(parents=True, exist_ok=True)
 
     ws = build_default_workspace(
         title=title,
