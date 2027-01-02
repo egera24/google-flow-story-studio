@@ -297,11 +297,12 @@ def _check_studio_isolation(pil_img) -> tuple[bool, float, float]:
 def _render_multi_roi_detail_strip(
     roi_items: list[tuple[str, Path, tuple[float, float, float, float]]],
     out_path: Path,
-    cols: int = 4,
-    tile_w: int = 480,
-    tile_h: int = 270,
+    cols: int = 3,
+    tile_w: int = 540,
+    tile_h: int = 360,
+    max_upscale: float = 2.5,
 ) -> Path | None:
-    """Renders per-zone multi-ROI detail crops so every active actor/prop region is magnified."""
+    """Renders per-zone multi-ROI detail crops at 1:1 (or up to 2.5x zoom for small wide-shot ROIs)."""
     if not roi_items:
         return None
     from PIL import Image, ImageDraw
@@ -325,7 +326,11 @@ def _render_multi_roi_detail_strip(
                 cx1, cy1 = int(w * x1n), int(h * y1n)
                 cx2, cy2 = max(cx1 + 1, int(w * x2n)), max(cy1 + 1, int(h * y2n))
                 cropped = rgb.crop((cx1, cy1, cx2, cy2))
-                cropped.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
+                scale = min(tile_w / cropped.width, tile_h / cropped.height, max_upscale)
+                new_w = max(1, int(round(cropped.width * scale)))
+                new_h = max(1, int(round(cropped.height * scale)))
+                if (new_w, new_h) != cropped.size:
+                    cropped = cropped.resize((new_w, new_h), Image.Resampling.LANCZOS)
                 ox = x0 + (tile_w - cropped.width) // 2
                 oy = y0 + (tile_h - cropped.height) // 2
                 sheet.paste(cropped, (ox, oy))
@@ -336,7 +341,7 @@ def _render_multi_roi_detail_strip(
         draw.text((x0 + 6, y0 + 5), label, fill=(130, 245, 220))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out_path, format="JPEG", quality=90)
+    sheet.save(out_path, format="JPEG", quality=92)
     return out_path
 
 
@@ -853,7 +858,32 @@ def qa_images(project_dir: Path, ep_id: str) -> tuple[list[str], list[str]]:
         if len(scene_sheet_items) > page_size:
             _render_labeled_sheet(scene_sheet_items[:page_size], ep_dir / f"_contact_sheet_{ep_id}.jpg", cols=4, tile_w=640, tile_h=360)
 
-        _render_multi_roi_detail_strip(roi_crop_items, ep_dir / f"_detail_crops_{ep_id}.jpg")
+        # Paginate detail crops (max 12 ROI tiles per sheet) so small faces never shrink to thumbnails
+        roi_page_size = 12
+        if len(roi_crop_items) <= roi_page_size:
+            _render_multi_roi_detail_strip(roi_crop_items, ep_dir / f"_detail_crops_{ep_id}.jpg")
+        else:
+            for r_idx in range(0, len(roi_crop_items), roi_page_size):
+                r_chunk = roi_crop_items[r_idx : r_idx + roi_page_size]
+                rp_num = (r_idx // roi_page_size) + 1
+                _render_multi_roi_detail_strip(r_chunk, ep_dir / f"_detail_crops_{ep_id}_p{rp_num}.jpg")
+            _render_multi_roi_detail_strip(roi_crop_items[:roi_page_size], ep_dir / f"_detail_crops_{ep_id}.jpg")
+
+        # Emit same-plate scale comparison sheet grouping scenes that share a wide/establishing cameraZone
+        zone_buckets: dict[str, list[tuple[str, Path]]] = {}
+        for sc in scenes:
+            s_num = int(sc["scene"])
+            vs = sc.get("visualSpec") if isinstance(sc.get("visualSpec"), dict) else {}
+            z_name = str(vs.get("cameraZone") or sc.get("cameraZone") or "").strip()
+            img_p = ep_dir / "images" / f"scene_{s_num:02d}.jpg"
+            if z_name and img_p.exists():
+                zone_buckets.setdefault(z_name, []).append((f"{z_name} S{s_num:02d}", img_p))
+        scale_items: list[tuple[str, Path]] = []
+        for z_name in sorted(zone_buckets.keys()):
+            if "wide" in z_name.lower() and len(zone_buckets[z_name]) >= 2:
+                scale_items.extend(zone_buckets[z_name])
+        if scale_items:
+            _render_labeled_sheet(scale_items[:12], ep_dir / f"_scale_check_{ep_id}.jpg", cols=3, tile_w=640, tile_h=360)
 
     # Auto-emit dynamic story-agnostic expected facts schema (v2)
     schema_doc = build_expected_facts_schema(project_dir, ep_id, cfg, ep)

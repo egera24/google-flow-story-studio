@@ -31,7 +31,7 @@ python "<plugin_dir>/scripts/telemetry_report.py" link-session "<project_dir>" -
      - `isolatedStudioBg: true` (verified by `qa_media.py` outer-6% border CV sensor!)
      - `positiveSurfacePhrase` (positive-only surface/costume wording used by `compile_prompts.py`)
      - `scaleRuler` (concrete physical size relative to room/props)
-     - `immutableTraits[]` and `forbiddenTraits[]` (evaluated strictly in Gate 1 QC, never emitted as negations in prompts)
+     - `immutableTraits[]` and `forbiddenTraits[]` (evaluated strictly in Gate 1 QC, never emitted as negations in prompts) — **MUST include an explicit Face & Eye Style Lock** for every character (e.g., `"large white-sclera cartoon eyes with black outlines and dark pupils"` in `immutableTraits`, `"solid black dot eyes, split/mangled eyeballs, or off-model face"` in `forbiddenTraits`). Never write ambiguous facial-scar phrases like `"crack through eye"` (models interpret `"through"` literally and split the eyeball); always write `"thin hairline crack/scar on brow above and cheek below an intact unbroken eye"`.
      - `voiceFingerprint` (`cadence`, `neverSays`, `sampleLines`) for speaking characters
    - **`setMaps.<setId>`**:
      - Unified **`cameraZones.<zoneId>`** objects: `{ flowName, localImage, lightingMood, defaultShotScale, bakedProps[], inspectionRois[], visibleWalls[], occludedWalls[] }`. Every `cameraZone` used by any scene MUST have a real plate image on disk (`[ZONE-NO-PLATE]` fails closed).
