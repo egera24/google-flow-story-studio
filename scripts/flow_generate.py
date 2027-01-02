@@ -349,35 +349,37 @@ class FlowPageDriver:
 
         pill_box = pill.bounding_box() or {"y": 800.0}
         pill_y = float(pill_box["y"])
+        # Popover sits strictly above the bottom pill and below the top header (y > 200)
+        pop_min_y = max(200.0, pill_y - 520.0)
+        pop_max_y = pill_y - 20.0
+
+        def _in_popover(bb: dict[str, float] | None) -> bool:
+            return bool(bb and pop_min_y <= bb["y"] < pop_max_y)
 
         try:
             pill.click()
-            time.sleep(0.5)
-            # Ensure Image mode (not Video) if mode tabs are visible above the bottom pill
-            img_tabs = self.page.locator("button:has-text('Image'), [role='tab']:has-text('Image')")
+            time.sleep(0.55)
+            # Ensure Image mode (not Video) strictly inside popover (never the top header 'Images' filter!)
+            img_tabs = self.page.locator("button:text-is('Image'), [role='tab']:text-is('Image')")
             for i in range(img_tabs.count()):
                 t = img_tabs.nth(i)
                 try:
-                    if t.is_visible():
-                        tb = t.bounding_box()
-                        if tb and tb["y"] < pill_y - 20:
-                            t.click()
-                            time.sleep(0.25)
-                            break
+                    if t.is_visible() and _in_popover(t.bounding_box()):
+                        t.click()
+                        time.sleep(0.25)
+                        break
                 except Exception:
                     continue
 
-            # Ensure desired outputs (e.g. x1) strictly inside popover (above bottom pill)
+            # Ensure desired outputs (e.g. x1) strictly inside popover
             out_btns = self.page.locator(f"button:text-is('{desired_outputs}')")
             for i in range(out_btns.count()):
                 ob = out_btns.nth(i)
                 try:
-                    if ob.is_visible():
-                        obb = ob.bounding_box()
-                        if obb and obb["y"] < pill_y - 20:
-                            ob.click()
-                            time.sleep(0.25)
-                            break
+                    if ob.is_visible() and _in_popover(ob.bounding_box()):
+                        ob.click()
+                        time.sleep(0.25)
+                        break
                 except Exception:
                     continue
 
@@ -387,16 +389,14 @@ class FlowPageDriver:
                 for i in range(th_btns.count()):
                     tb = th_btns.nth(i)
                     try:
-                        if tb.is_visible():
-                            tbb = tb.bounding_box()
-                            if tbb and tbb["y"] < pill_y - 20:
-                                tb.click()
-                                time.sleep(0.25)
-                                break
+                        if tb.is_visible() and _in_popover(tb.bounding_box()):
+                            tb.click()
+                            time.sleep(0.25)
+                            break
                     except Exception:
                         continue
 
-            # Select desired model if not already active — ONLY click controls inside popover (y < pill_y - 20)
+            # Select desired model if not already active — ONLY click controls inside popover
             if not already_model:
                 def _find_popover_match(text_needle: str) -> Any:
                     locs = self.page.locator(
@@ -405,10 +405,7 @@ class FlowPageDriver:
                     for idx in range(locs.count()):
                         el = locs.nth(idx)
                         try:
-                            if not el.is_visible():
-                                continue
-                            eb = el.bounding_box()
-                            if eb and eb["y"] < pill_y - 20:
+                            if el.is_visible() and _in_popover(el.bounding_box()):
                                 return el
                         except Exception:
                             continue
