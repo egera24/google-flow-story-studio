@@ -347,54 +347,87 @@ class FlowPageDriver:
         if already_model and already_out and not desired_thinking:
             return True, desired_model
 
+        pill_box = pill.bounding_box() or {"y": 800.0}
+        pill_y = float(pill_box["y"])
+
         try:
             pill.click()
             time.sleep(0.5)
-            # Ensure Image mode (not Video) if mode tabs are visible
-            img_tab = self.page.locator("button:has-text('Image'), [role='tab']:has-text('Image')").first
-            if img_tab.count() > 0 and img_tab.is_visible():
+            # Ensure Image mode (not Video) if mode tabs are visible above the bottom pill
+            img_tabs = self.page.locator("button:has-text('Image'), [role='tab']:has-text('Image')")
+            for i in range(img_tabs.count()):
+                t = img_tabs.nth(i)
                 try:
-                    img_tab.click()
-                    time.sleep(0.25)
+                    if t.is_visible():
+                        tb = t.bounding_box()
+                        if tb and tb["y"] < pill_y - 20:
+                            t.click()
+                            time.sleep(0.25)
+                            break
                 except Exception:
-                    pass
+                    continue
 
-            # Ensure desired outputs (e.g. x1)
-            out_btn = self.page.locator(f"button:text-is('{desired_outputs}')").first
-            if out_btn.count() > 0 and out_btn.is_visible():
+            # Ensure desired outputs (e.g. x1) strictly inside popover (above bottom pill)
+            out_btns = self.page.locator(f"button:text-is('{desired_outputs}')")
+            for i in range(out_btns.count()):
+                ob = out_btns.nth(i)
                 try:
-                    out_btn.click()
-                    time.sleep(0.25)
+                    if ob.is_visible():
+                        obb = ob.bounding_box()
+                        if obb and obb["y"] < pill_y - 20:
+                            ob.click()
+                            time.sleep(0.25)
+                            break
                 except Exception:
-                    pass
+                    continue
 
             # Ensure desired thinking level if specified (e.g. Low / Medium / High)
             if desired_thinking:
-                th_btn = self.page.locator(f"button:text-is('{desired_thinking}')").first
-                if th_btn.count() > 0 and th_btn.is_visible():
+                th_btns = self.page.locator(f"button:text-is('{desired_thinking}')")
+                for i in range(th_btns.count()):
+                    tb = th_btns.nth(i)
                     try:
-                        th_btn.click()
-                        time.sleep(0.25)
+                        if tb.is_visible():
+                            tbb = tb.bounding_box()
+                            if tbb and tbb["y"] < pill_y - 20:
+                                tb.click()
+                                time.sleep(0.25)
+                                break
                     except Exception:
-                        pass
+                        continue
 
-            # Select desired model if not already active
+            # Select desired model if not already active — ONLY click controls inside popover (y < pill_y - 20)
             if not already_model:
-                # Try direct model option or model dropdown inside popover
-                opt = self.page.locator(f"button:has-text('{desired_model}'), [role='option']:has-text('{desired_model}'), [role='menuitem']:has-text('{desired_model}')").first
-                if opt.count() == 0 or not opt.is_visible():
-                    # Open inner model dropdown
-                    dd = self.page.locator("button:has-text('Nano Banana')").first
-                    if dd.count() > 0 and dd.is_visible():
+                def _find_popover_match(text_needle: str) -> Any:
+                    locs = self.page.locator(
+                        f"button:has-text('{text_needle}'), [role='option']:has-text('{text_needle}'), [role='menuitem']:has-text('{text_needle}')"
+                    )
+                    for idx in range(locs.count()):
+                        el = locs.nth(idx)
+                        try:
+                            if not el.is_visible():
+                                continue
+                            eb = el.bounding_box()
+                            if eb and eb["y"] < pill_y - 20:
+                                return el
+                        except Exception:
+                            continue
+                    return None
+
+                opt = _find_popover_match(desired_model)
+                if opt is None:
+                    # Open the INNER model dropdown inside the popover (NOT the bottom pill!)
+                    dd = _find_popover_match("Nano Banana")
+                    if dd is not None:
                         dd.click()
-                        time.sleep(0.4)
-                        opt = self.page.locator(f"button:has-text('{desired_model}'), [role='option']:has-text('{desired_model}'), [role='menuitem']:has-text('{desired_model}')").first
-                if opt.count() > 0 and opt.is_visible():
+                        time.sleep(0.45)
+                        opt = _find_popover_match(desired_model)
+                if opt is not None:
                     opt.click()
-                    time.sleep(0.4)
+                    time.sleep(0.45)
 
             self.page.keyboard.press("Escape")
-            time.sleep(0.3)
+            time.sleep(0.35)
             after_pill = re.sub(r"\s+", " ", (pill.inner_text() or "").strip())
             return desired_model.lower() in after_pill.lower(), after_pill or cur_pill
         except Exception:
@@ -719,11 +752,18 @@ def _open_flow_session(
     except Exception:
         pass
     time.sleep(2.5)
-    _, active_model = driver.ensure_flow_settings(
+    ok_settings, active_model = driver.ensure_flow_settings(
         desired_model=desired_model,
         desired_outputs=desired_outputs,
         desired_thinking=desired_thinking,
     )
+    if not ok_settings:
+        shot = driver.save_diagnostic("fatal_model_mismatch")
+        ctx.close()
+        raise RuntimeError(
+            f"MODEL_MISMATCH: failed to lock Flow model to '{desired_model}' (active pill='{active_model}'). "
+            f"Refusing to silently generate on wrong model. Diagnostic: {shot}"
+        )
     return ctx, page, driver, active_model
 
 
